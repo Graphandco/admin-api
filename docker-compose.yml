@@ -13,9 +13,13 @@ services:
       - ${DOCKER_SOCKET_PATH:-/var/run/docker.sock}:/var/run/docker.sock
       # Logs Caddy (tail) — même chemin que le conteneur caddy
       - /var/log/caddy:/var/log/caddy:ro
+      # Certificats TLS Caddy
+      - caddy_data:/caddy-data:ro
       # Stats VPS : accès aux métriques du HÔTE (pas du conteneur)
       - /proc:/hostproc:ro
       - /:/hostfs:ro
+      # Édition fichiers / compose (file manager + registry deploy) — overlay rw
+      - /var/www/docker-stack:/hostfs/var/www/docker-stack:rw
     networks:
       - web-network
     environment:
@@ -37,6 +41,15 @@ services:
       - CADDY_ADMIN_URL=${CADDY_ADMIN_URL:-http://caddy:2019}
       - CADDY_CONTAINER_NAME=${CADDY_CONTAINER_NAME:-caddy}
       - CADDY_LOG_DIR=${CADDY_LOG_DIR:-/var/log/caddy}
+      - CADDY_DATA_DIR=${CADDY_DATA_DIR:-/caddy-data}
+      - SQL_MYSQL_HOST=${SQL_MYSQL_HOST:-mysql}
+      - SQL_MYSQL_PORT=${SQL_MYSQL_PORT:-3306}
+      - SQL_MYSQL_USER=${SQL_MYSQL_USER:-}
+      - SQL_MYSQL_PASSWORD=${SQL_MYSQL_PASSWORD:-}
+      - SQL_POSTGRES_HOST=${SQL_POSTGRES_HOST:-postgres}
+      - SQL_POSTGRES_PORT=${SQL_POSTGRES_PORT:-5432}
+      - SQL_POSTGRES_USER=${SQL_POSTGRES_USER:-}
+      - SQL_POSTGRES_PASSWORD=${SQL_POSTGRES_PASSWORD:-}
     cpus: 0.5
     mem_limit: 256m
     security_opt:
@@ -50,3 +63,8 @@ services:
 networks:
   web-network:
     external: true
+
+volumes:
+  caddy_data:
+    external: true
+    name: caddy_data

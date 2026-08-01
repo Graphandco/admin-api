@@ -20,6 +20,13 @@ const backupsRoutes = require('./routes/backups');
 const nasRoutes = require('./routes/nas');
 const deployRoutes = require('./routes/deploy');
 const caddyRoutes = require('./routes/caddy');
+const sqlRoutes = require('./routes/sql');
+const registryRoutes = require('./routes/registry');
+const securityRoutes = require('./routes/security');
+const cronRoutes = require('./routes/cron');
+const filesRoutes = require('./routes/files');
+const notificationsRoutes = require('./routes/notifications');
+const logsRoutes = require('./routes/logs');
 
 const app = express();
 
@@ -33,7 +40,7 @@ const apiLimiter = rateLimit({
 });
 
 // Middleware
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 
 /**
  * Authentification par clé API (X-API-Key ou Authorization: Bearer)
@@ -74,6 +81,13 @@ app.use('/api/backups', backupsRoutes);
 app.use('/api/nas', nasRoutes);
 app.use('/api/deploy', deployRoutes);
 app.use('/api/caddy', caddyRoutes);
+app.use('/api/sql', sqlRoutes);
+app.use('/api/registry', registryRoutes);
+app.use('/api/security', securityRoutes);
+app.use('/api/cron', cronRoutes);
+app.use('/api/files', filesRoutes);
+app.use('/api/notifications', notificationsRoutes);
+app.use('/api/logs', logsRoutes);
 
 // 404
 app.use((_, res) => {
@@ -83,4 +97,16 @@ app.use((_, res) => {
 // Démarrage
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Admin API listening on port ${PORT}`);
+  try {
+    const { startMonitorScheduler } = require('./lib/monitor-scheduler');
+    startMonitorScheduler();
+  } catch (err) {
+    console.error('Failed to start monitor scheduler:', err.message);
+  }
+  try {
+    const { startUpdateChecksScheduler } = require('./lib/update-checks-scheduler');
+    startUpdateChecksScheduler();
+  } catch (err) {
+    console.error('Failed to start update-checks scheduler:', err.message);
+  }
 });

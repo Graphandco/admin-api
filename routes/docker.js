@@ -3,11 +3,29 @@
  */
 
 const express = require('express');
+const fs = require('fs');
+const { exec } = require('child_process');
+const { promisify } = require('util');
 const Docker = require('dockerode');
 const { DOCKER_SOCKET_PATH } = require('../config');
+const {
+  getComposeContext,
+  shellQuote,
+} = require('../lib/compose');
+const { pullImage } = require('../lib/docker-pull');
+const { checkContainerImageUpdate, isOfficialImage } = require('../lib/image-updates');
 
+const execAsync = promisify(exec);
 const router = express.Router();
 const docker = new Docker({ socketPath: DOCKER_SOCKET_PATH });
+
+/** Image provenant d'un registry (host/repo:tag), pas une image locale simple */
+function isRegistryImageName(image) {
+  if (!image || typeof image !== 'string') return false;
+  const name = image.split('@')[0];
+  const first = name.split('/')[0];
+  return first.includes('.') || /:\d+$/.test(first);
+}
 
 /**
  * GET /ps - Liste des conteneurs (équivalent de docker ps -a)
@@ -132,6 +150,10 @@ router.post('/container/:id/start', async (req, res) => {
     await container.start();
     res.json({ success: true });
   } catch (err) {
+    // 304 = déjà démarré
+    if (err.statusCode === 304 || /already started/i.test(err.message || '')) {
+      return res.json({ success: true, alreadyStarted: true });
+    }
     console.error('docker start error:', err.message);
     res.status(500).json({
       success: false,
@@ -149,6 +171,10 @@ router.post('/container/:id/stop', async (req, res) => {
     await container.stop();
     res.json({ success: true });
   } catch (err) {
+    // 304 = déjà arrêté
+    if (err.statusCode === 304 || /already stopped/i.test(err.message || '')) {
+      return res.json({ success: true, alreadyStopped: true });
+    }
     console.error('docker stop error:', err.message);
     res.status(500).json({
       success: false,
@@ -198,29 +224,32 @@ router.post('/container/:id/compose', async (req, res) => {
   try {
     const container = docker.getContainer(req.params.id);
     const inspect = await container.inspect();
-    const labels = inspect.Config?.Labels || {};
-    const project = labels['com.docker.compose.project'];
-    const service = labels['com.docker.compose.service'];
-    const workingDir = labels['com.docker.compose.project.working_dir'];
-    const projectsRoot = process.env.COMPOSE_PROJECTS_ROOT || '/var/www/docker-stack';
-    const baseDir = workingDir || (project ? `${projectsRoot}/${project}` : null);
+    const { project, service, baseDir } = getComposeContext(inspect);
     if (!project || !service || !baseDir) {
       return res.status(400).json({
         success: false,
         error: 'Conteneur non géré par docker compose ou labels manquants',
       });
     }
-    const { exec } = require('child_process');
-    const { promisify } = require('util');
-    const execAsync = promisify(exec);
-    const cmd = `cd ${baseDir} && docker compose -p ${project} up -d ${service}`;
-    await execAsync(cmd, { timeout: 60000, maxBuffer: 1024 * 1024 });
+    if (!fs.existsSync(baseDir)) {
+      return res.status(400).json({
+        success: false,
+        error: `Répertoire compose introuvable: ${baseDir}`,
+      });
+    }
+    const cmd = [
+      `cd ${shellQuote(baseDir)}`,
+      `docker compose -p ${shellQuote(project)} down`,
+      `docker compose -p ${shellQuote(project)} up -d ${shellQuote(service)}`,
+    ].join(' && ');
+    await execAsync(cmd, { timeout: 180000, maxBuffer: 2 * 1024 * 1024 });
     res.json({ success: true });
   } catch (err) {
     console.error('docker compose up error:', err.message);
+    const detail = [err.message, err.stderr].filter(Boolean).join(' — ');
     res.status(500).json({
       success: false,
-      error: err.message || 'Erreur lors du démarrage compose',
+      error: detail || 'Erreur lors du démarrage compose',
     });
   }
 });
@@ -232,29 +261,159 @@ router.post('/container/:id/build', async (req, res) => {
   try {
     const container = docker.getContainer(req.params.id);
     const inspect = await container.inspect();
-    const labels = inspect.Config?.Labels || {};
-    const project = labels['com.docker.compose.project'];
-    const service = labels['com.docker.compose.service'];
-    const workingDir = labels['com.docker.compose.project.working_dir'];
-    const projectsRoot = process.env.COMPOSE_PROJECTS_ROOT || '/var/www/docker-stack';
-    const baseDir = workingDir || (project ? `${projectsRoot}/${project}` : null);
+    const imageName = inspect.Config?.Image || '';
+    if (isRegistryImageName(imageName)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Image registry : utiliser Pull au lieu de Build',
+      });
+    }
+    const { project, service, baseDir } = getComposeContext(inspect);
     if (!project || !service || !baseDir) {
       return res.status(400).json({
         success: false,
         error: 'Conteneur non géré par docker compose ou labels manquants',
       });
     }
-    const { exec } = require('child_process');
-    const { promisify } = require('util');
-    const execAsync = promisify(exec);
-    const cmd = `cd ${baseDir} && docker compose -p ${project} build ${service}`;
-    await execAsync(cmd, { timeout: 120000, maxBuffer: 1024 * 1024 });
+    if (!fs.existsSync(baseDir)) {
+      return res.status(400).json({
+        success: false,
+        error: `Répertoire compose introuvable: ${baseDir}`,
+      });
+    }
+    const cmd = `cd ${shellQuote(baseDir)} && docker compose -p ${shellQuote(project)} build ${shellQuote(service)}`;
+    await execAsync(cmd, { timeout: 300000, maxBuffer: 4 * 1024 * 1024 });
     res.json({ success: true });
   } catch (err) {
     console.error('docker build error:', err.message);
+    const detail = [err.message, err.stderr].filter(Boolean).join(' — ');
     res.status(500).json({
       success: false,
-      error: err.message || 'Erreur lors du build',
+      error: detail || 'Erreur lors du build',
+    });
+  }
+});
+
+/**
+ * POST /container/:id/pull - Pull de l'image (registry)
+ */
+router.post('/container/:id/pull', async (req, res) => {
+  try {
+    const container = docker.getContainer(req.params.id);
+    const inspect = await container.inspect();
+    const imageName = inspect.Config?.Image;
+    if (!imageName) {
+      return res.status(400).json({
+        success: false,
+        error: 'Nom d\'image introuvable pour ce conteneur',
+      });
+    }
+    await pullImage(imageName);
+    res.json({ success: true, image: imageName });
+  } catch (err) {
+    console.error('docker pull error:', err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur lors du pull',
+    });
+  }
+});
+
+/**
+ * GET /updates — Images Docker Hub officielles (library/*) vs digest distant
+ */
+router.get('/updates', async (req, res) => {
+  try {
+    const containers = await docker.listContainers({ all: true });
+    const targets = containers.filter((c) => isOfficialImage(c.Image));
+
+    const results = [];
+    for (const c of targets) {
+      results.push(await checkContainerImageUpdate(docker, c));
+    }
+
+    results.sort((a, b) => {
+      if (a.updateAvailable !== b.updateAvailable) {
+        return a.updateAvailable ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name, 'fr');
+    });
+
+    res.json({
+      success: true,
+      source: 'docker.io/library',
+      checkedAt: new Date().toISOString(),
+      count: results.length,
+      updateCount: results.filter((r) => r.updateAvailable).length,
+      updates: results,
+    });
+  } catch (err) {
+    console.error('docker updates list error:', err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur lors de la vérification des mises à jour',
+    });
+  }
+});
+
+/**
+ * POST /updates/:id — Pull image officielle + recreate compose
+ */
+router.post('/updates/:id', async (req, res) => {
+  try {
+    const container = docker.getContainer(req.params.id);
+    const inspect = await container.inspect();
+    const imageName = inspect.Config?.Image;
+    if (!imageName) {
+      return res.status(400).json({
+        success: false,
+        error: "Nom d'image introuvable pour ce conteneur",
+      });
+    }
+    if (!isOfficialImage(imageName)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Mises à jour limitées aux images officielles Docker Hub',
+      });
+    }
+
+    await pullImage(imageName);
+
+    const ctx = getComposeContext(inspect);
+    if (ctx.project && ctx.service && ctx.baseDir && fs.existsSync(ctx.baseDir)) {
+      const cmd = [
+        `cd ${shellQuote(ctx.baseDir)}`,
+        `docker compose -p ${shellQuote(ctx.project)} up -d --force-recreate --pull never ${shellQuote(ctx.service)}`,
+      ].join(' && ');
+      await execAsync(cmd, { timeout: 300000, maxBuffer: 4 * 1024 * 1024 });
+      try {
+        const { refreshKind } = require('../lib/update-checks');
+        await refreshKind('docker');
+      } catch (refreshErr) {
+        console.warn('docker update: refresh counts failed:', refreshErr.message);
+      }
+      return res.json({
+        success: true,
+        image: imageName,
+        method: 'compose',
+        project: ctx.project,
+        service: ctx.service,
+      });
+    }
+
+    return res.status(400).json({
+      success: false,
+      error:
+        'Conteneur sans labels compose : pull effectué, mais recreate automatique impossible. Relancez via compose.',
+      image: imageName,
+      pulled: true,
+    });
+  } catch (err) {
+    console.error('docker update apply error:', err.message);
+    const detail = [err.message, err.stderr].filter(Boolean).join(' — ');
+    res.status(500).json({
+      success: false,
+      error: detail || 'Erreur lors de la mise à jour',
     });
   }
 });

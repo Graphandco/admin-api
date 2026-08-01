@@ -1,97 +1,22 @@
 /**
- * Routes pour les stats système du VPS (RAM, CPU, disque)
+ * Routes pour les stats système du VPS (RAM, CPU, disque, infos hôte)
  * Lit les métriques du HÔTE via /hostproc et /hostfs montés dans le conteneur.
  */
 const express = require('express');
-const fs = require('fs');
-const { execSync } = require('child_process');
-const path = require('path');
 const { getPool } = require('../lib/db');
 const { METRICS_TIMEZONE } = require('../config');
+const {
+  canReadHost,
+  parseMeminfo,
+  parseCpuStat,
+  parseDf,
+  parseUptime,
+  parseHostInfo,
+  parseTopRamProcesses,
+  formatBytes,
+} = require('../lib/host-metrics');
 
 const router = express.Router();
-
-const HOST_PROC = '/hostproc';
-const HOST_FS = '/hostfs';
-
-function canReadHost() {
-  try {
-    fs.accessSync(path.join(HOST_PROC, 'meminfo'), fs.constants.R_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function parseMeminfo() {
-  const meminfoPath = path.join(HOST_PROC, 'meminfo');
-  const content = fs.readFileSync(meminfoPath, 'utf8');
-  const lines = content.split('\n');
-  const get = (key) => {
-    const line = lines.find((l) => l.startsWith(key));
-    if (!line) return 0;
-    const match = line.match(/\d+/);
-    return match ? parseInt(match[0], 10) * 1024 : 0; // kB -> bytes
-  };
-  const memTotal = get('MemTotal:');
-  const memAvailable = get('MemAvailable:');
-  const memUsed = memTotal - memAvailable;
-  return { total: memTotal, used: memUsed };
-}
-
-async function parseCpuStat() {
-  const statPath = path.join(HOST_PROC, 'stat');
-  let prevTotal, prevIdle;
-  try {
-    const prev = fs.readFileSync(statPath, 'utf8');
-    const prevFields = prev.split('\n')[0].split(/\s+/).slice(1).map(Number);
-    prevTotal = prevFields.reduce((a, b) => a + b, 0);
-    prevIdle = prevFields[3];
-  } catch {
-    return 0;
-  }
-
-  await new Promise((r) => setTimeout(r, 500));
-
-  try {
-    const curr = fs.readFileSync(statPath, 'utf8');
-    const currFields = curr.split('\n')[0].split(/\s+/).slice(1).map(Number);
-    const currTotal = currFields.reduce((a, b) => a + b, 0);
-    const currIdle = currFields[3];
-    const totalDelta = currTotal - prevTotal;
-    const idleDelta = currIdle - prevIdle;
-    const percent = totalDelta > 0 ? Math.round(100 * (1 - idleDelta / totalDelta)) : 0;
-    return Math.min(100, Math.max(0, percent));
-  } catch {
-    return 0;
-  }
-}
-
-function parseUptime() {
-  try {
-    const content = fs.readFileSync(path.join(HOST_PROC, 'uptime'), 'utf8');
-    const match = content.match(/^(\d+(?:\.\d+)?)/);
-    const seconds = match ? parseFloat(match[1]) : 0;
-    return Math.floor(seconds);
-  } catch {
-    return 0;
-  }
-}
-
-function parseDf() {
-  try {
-    const out = execSync(`df -k ${HOST_FS} 2>/dev/null | tail -1`, { encoding: 'utf8' });
-    const parts = out.trim().split(/\s+/);
-    // df -k : Filesystem 1K-blocks Used Available Use% Mounted
-    const totalK = parseInt(parts[1], 10) || 0;
-    const usedK = parseInt(parts[2], 10) || 0;
-    const total = totalK * 1024;
-    const used = usedK * 1024;
-    return { total, used };
-  } catch {
-    return { total: 0, used: 0 };
-  }
-}
 
 const VPS_METRICS_TABLE = 'vps_metrics';
 
@@ -179,7 +104,6 @@ router.get('/stats/history', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Date hors de la plage (7 derniers jours)' });
     }
 
-    // ts est stocké en UTC. On filtre par jour en Europe/Paris via CONVERT_TZ.
     const [rows] = await pool.execute(
       `SELECT ts, cpu_percent, mem_used, mem_total, disk_used, disk_total
        FROM ${VPS_METRICS_TABLE}
@@ -218,12 +142,15 @@ router.get('/stats', async (req, res) => {
       });
     }
 
-    const [mem, cpuPercent, disk, uptimeSeconds] = await Promise.all([
-      Promise.resolve(parseMeminfo()),
-      parseCpuStat(),
-      Promise.resolve(parseDf()),
-      Promise.resolve(parseUptime()),
-    ]);
+    const [mem, cpuPercent, disk, uptimeSeconds, topRamProcesses, host] =
+      await Promise.all([
+        Promise.resolve(parseMeminfo()),
+        parseCpuStat(),
+        Promise.resolve(parseDf()),
+        Promise.resolve(parseUptime()),
+        Promise.resolve(parseTopRamProcesses(5)),
+        Promise.resolve(parseHostInfo()),
+      ]);
 
     const totalMem = mem.total;
     const usedMem = mem.used;
@@ -254,6 +181,8 @@ router.get('/stats', async (req, res) => {
           usedFormatted: formatBytes(diskUsed),
           totalFormatted: formatBytes(diskTotal),
         },
+        host,
+        topRamProcesses,
       },
     });
   } catch (err) {
@@ -264,13 +193,5 @@ router.get('/stats', async (req, res) => {
     });
   }
 });
-
-function formatBytes(bytes) {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
-}
 
 module.exports = router;

@@ -1,9 +1,15 @@
 /**
- * Routes pour les sites (Agence)
- * Table websites: id, client_id, address, backoffice
+ * Routes pour les sites (Agence) — table websites MySQL
+ * + monitoring HTTP (historique site_checks)
  */
 const express = require('express');
 const { getPool } = require('../lib/db');
+const {
+  enrichSites,
+  getMonitorSummary,
+  runAllSiteChecks,
+  listWebsites,
+} = require('../lib/site-monitor');
 
 const router = express.Router();
 
@@ -20,24 +26,52 @@ function rowToSite(row) {
 }
 
 /**
- * GET /sites - Liste tous les sites avec nom client
+ * GET /sites — liste + données monitoring
  */
 router.get('/', async (req, res) => {
   try {
     const pool = getPool();
-    const [rows] = await pool.query(
-      `SELECT w.id, w.client_id, w.address, w.backoffice,
-              c.company AS client_company, c.name AS client_name
-       FROM websites w
-       LEFT JOIN clients c ON c.id = w.client_id
-       ORDER BY w.address ASC`
-    );
-    res.json({ success: true, sites: rows.map(rowToSite) });
+    const rows = await listWebsites(pool);
+    const base = rows.map(rowToSite);
+    const sites = await enrichSites(base);
+    const summary = await getMonitorSummary(sites);
+    res.json({
+      success: true,
+      sites,
+      summary,
+      checkedAt: new Date().toISOString(),
+    });
   } catch (err) {
     console.error('sites list error:', err.message);
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur lors de la récupération des sites',
+    });
+  }
+});
+
+/**
+ * POST /sites/check — lance un cycle de checks immédiat
+ */
+router.post('/check', async (req, res) => {
+  try {
+    const result = await runAllSiteChecks();
+    const pool = getPool();
+    const rows = await listWebsites(pool);
+    const sites = await enrichSites(rows.map(rowToSite));
+    const summary = await getMonitorSummary(sites);
+    res.json({
+      success: true,
+      ...result,
+      sites,
+      summary,
+      checkedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.error('sites check error:', err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur lors des checks',
     });
   }
 });
@@ -63,7 +97,7 @@ router.post('/', async (req, res) => {
         clientId,
         String(body.address ?? '').trim().slice(0, 500),
         String(body.backoffice ?? '').trim().slice(0, 500),
-      ]
+      ],
     );
     const [rows] = await pool.query(
       `SELECT w.id, w.client_id, w.address, w.backoffice,
@@ -71,7 +105,7 @@ router.post('/', async (req, res) => {
        FROM websites w
        LEFT JOIN clients c ON c.id = w.client_id
        WHERE w.id = ?`,
-      [result.insertId]
+      [result.insertId],
     );
     res.status(201).json({ success: true, site: rowToSite(rows[0]) });
   } catch (err) {
@@ -96,7 +130,7 @@ router.put('/:id', async (req, res) => {
         String(body.address ?? '').trim().slice(0, 500),
         String(body.backoffice ?? '').trim().slice(0, 500),
         req.params.id,
-      ]
+      ],
     );
     if (result.affectedRows === 0) {
       return res.status(404).json({ success: false, error: 'Site introuvable' });
@@ -107,7 +141,7 @@ router.put('/:id', async (req, res) => {
        FROM websites w
        LEFT JOIN clients c ON c.id = w.client_id
        WHERE w.id = ?`,
-      [req.params.id]
+      [req.params.id],
     );
     res.json({ success: true, site: rowToSite(rows[0]) });
   } catch (err) {
