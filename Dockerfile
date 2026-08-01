@@ -1,7 +1,7 @@
 FROM node:20-alpine
 
-# Docker CLI pour lancer des conteneurs temporaires (scripts sur l'hôte)
-RUN apk add --no-cache docker-cli
+# Docker CLI + Compose V2 (redeploy registry, scripts sur l'hôte)
+RUN apk add --no-cache docker-cli docker-cli-compose
 
 WORKDIR /app
 

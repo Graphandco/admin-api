@@ -8,8 +8,15 @@ const { execFile } = require('child_process');
 const { promisify } = require('util');
 const express = require('express');
 const Docker = require('dockerode');
-const { DOCKER_SOCKET_PATH, CADDY_ADMIN_URL, CADDY_CONTAINER_NAME, CADDY_LOG_DIR } = require('../config');
+const {
+  DOCKER_SOCKET_PATH,
+  CADDY_ADMIN_URL,
+  CADDY_CONTAINER_NAME,
+  CADDY_LOG_DIR,
+  CADDY_DATA_DIR,
+} = require('../config');
 const { parseCaddyConfig, postProcess } = require('../lib/caddy-config-parse');
+const { listCaddyCertificates } = require('../lib/caddy-certificates');
 
 const execFileAsync = promisify(execFile);
 const router = express.Router();
@@ -22,7 +29,14 @@ function fetchCaddyConfigJson() {
   const url = `${CADDY_ADMIN_URL}/config/`;
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(), FETCH_TIMEOUT_MS);
-  return fetch(url, { signal: ac.signal, headers: { Accept: 'application/json' } })
+  // Caddy admin enforce_origin : Origin vide → 403. Doit matcher origins du Caddyfile (caddy:2019, …).
+  return fetch(url, {
+    signal: ac.signal,
+    headers: {
+      Accept: 'application/json',
+      Origin: CADDY_ADMIN_URL,
+    },
+  })
     .finally(() => clearTimeout(t))
     .then(async (r) => {
       if (!r.ok) {
@@ -102,6 +116,19 @@ router.get('/redirects', async (req, res) => {
   } catch (err) {
     console.error('caddy redirects error:', err.message);
     res.status(502).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * GET /certificates — certificats TLS lus depuis le volume Caddy (CADDY_DATA_DIR)
+ */
+router.get('/certificates', async (req, res) => {
+  try {
+    const data = await listCaddyCertificates(CADDY_DATA_DIR);
+    res.json({ success: true, data });
+  } catch (err) {
+    console.error('caddy certificates error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
