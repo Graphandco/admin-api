@@ -15,6 +15,7 @@ const {
   parseTopRamProcesses,
   formatBytes,
 } = require('../lib/host-metrics');
+const { getStorageOverview } = require('../lib/storage');
 
 const router = express.Router();
 
@@ -190,6 +191,28 @@ router.get('/stats', async (req, res) => {
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur lors de la récupération des stats',
+    });
+  }
+});
+
+/**
+ * GET /system/storage — disque hôte + usage Docker (images, conteneurs, volumes…)
+ */
+router.get('/storage', async (req, res) => {
+  try {
+    if (!canReadHost()) {
+      return res.status(503).json({
+        success: false,
+        error: 'Stockage indisponible: montage /hostproc|/hostfs manquant.',
+      });
+    }
+    const data = await getStorageOverview();
+    res.json({ success: true, data });
+  } catch (err) {
+    console.error('system storage error:', err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur lors de la récupération du stockage',
     });
   }
 });

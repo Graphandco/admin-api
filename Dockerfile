@@ -1,7 +1,7 @@
 FROM node:20-alpine
 
-# Docker CLI + Compose V2 (redeploy registry, scripts sur l'hôte)
-RUN apk add --no-cache docker-cli docker-cli-compose
+# Docker CLI + Compose V2 + Buildx (prune cache build)
+RUN apk add --no-cache docker-cli docker-cli-compose docker-cli-buildx
 
 WORKDIR /app
 

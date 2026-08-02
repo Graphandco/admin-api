@@ -14,6 +14,11 @@ const {
 } = require('../lib/compose');
 const { pullImage } = require('../lib/docker-pull');
 const { checkContainerImageUpdate, isOfficialImage } = require('../lib/image-updates');
+const {
+  listOrphanContainers,
+  removeContainersByIds,
+} = require('../lib/docker-orphans');
+const { pruneBuilderCache } = require('../lib/storage');
 
 const execAsync = promisify(exec);
 const router = express.Router();
@@ -50,6 +55,100 @@ router.get('/ps', async (req, res) => {
       success: false,
       error: 'Erreur lors de la récupération des conteneurs',
       message: err.message,
+    });
+  }
+});
+
+/**
+ * GET /orphans — conteneurs hors Compose / projet disparu / service retiré
+ */
+router.get('/orphans', async (req, res) => {
+  try {
+    const orphans = await listOrphanContainers(docker);
+    res.json({ success: true, count: orphans.length, orphans });
+  } catch (err) {
+    console.error('docker orphans error:', err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur lors de la détection des orphelins',
+    });
+  }
+});
+
+/**
+ * POST /orphans/remove — supprimer un ou plusieurs orphelins
+ * Body: { id?: string, ids?: string[], all?: boolean }
+ */
+router.post('/orphans/remove', async (req, res) => {
+  try {
+    const { id, ids, all } = req.body || {};
+    let targetIds = [];
+
+    if (all) {
+      const orphans = await listOrphanContainers(docker);
+      targetIds = orphans.map((o) => o.id);
+    } else if (Array.isArray(ids) && ids.length) {
+      targetIds = ids.map(String);
+    } else if (id) {
+      targetIds = [String(id)];
+    }
+
+    if (!targetIds.length) {
+      return res.json({ success: true, removed: 0, results: [] });
+    }
+
+    const orphans = await listOrphanContainers(docker);
+    const orphanSet = new Set(orphans.map((o) => o.id));
+    const allowed = targetIds.filter(
+      (tid) =>
+        orphanSet.has(tid) ||
+        [...orphanSet].some((oid) => oid.startsWith(tid) || tid.startsWith(oid)),
+    );
+
+    if (!allowed.length) {
+      return res.status(400).json({
+        success: false,
+        error: 'Aucun conteneur orphelin correspondant',
+      });
+    }
+
+    const results = await removeContainersByIds(docker, allowed);
+    const removed = results.filter((r) => r.success).length;
+    const failed = results.filter((r) => !r.success);
+    res.json({
+      success: failed.length === 0,
+      removed,
+      results,
+      error: failed.length
+        ? `${failed.length} suppression(s) en échec`
+        : undefined,
+    });
+  } catch (err) {
+    console.error('docker orphans remove error:', err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur à la suppression des orphelins',
+    });
+  }
+});
+
+/**
+ * POST /builder-prune — docker buildx prune -af (cache de build)
+ */
+router.post('/builder-prune', async (req, res) => {
+  try {
+    const result = await pruneBuilderCache();
+    res.json({
+      success: true,
+      spaceReclaimed: result.spaceReclaimed,
+      spaceReclaimedFormatted: result.spaceReclaimedFormatted,
+      output: result.output,
+    });
+  } catch (err) {
+    console.error('docker builder-prune error:', err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur lors du prune du build cache',
     });
   }
 });
