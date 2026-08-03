@@ -18,6 +18,11 @@ const {
   listOrphanContainers,
   removeContainersByIds,
 } = require('../lib/docker-orphans');
+const {
+  listDanglingImages,
+  removeDanglingImage,
+  pruneFreeDanglingImages,
+} = require('../lib/dangling-images');
 const { pruneBuilderCache } = require('../lib/storage');
 
 const execAsync = promisify(exec);
@@ -128,6 +133,53 @@ router.post('/orphans/remove', async (req, res) => {
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur à la suppression des orphelins',
+    });
+  }
+});
+
+/**
+ * GET /dangling-images — images <none> + conteneurs ancestor + commandes
+ */
+router.get('/dangling-images', async (req, res) => {
+  try {
+    const data = await listDanglingImages(docker);
+    res.json({ success: true, ...data });
+  } catch (err) {
+    console.error('docker dangling-images error:', err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur lors de la liste des images dangling',
+    });
+  }
+});
+
+/**
+ * POST /dangling-images/remove — supprimer une image libre, ou toutes les libres
+ * Body: { id?: string, allFree?: boolean }
+ */
+router.post('/dangling-images/remove', async (req, res) => {
+  try {
+    const { id, allFree } = req.body || {};
+
+    if (allFree) {
+      const result = await pruneFreeDanglingImages(docker);
+      return res.status(result.success ? 200 : 400).json(result);
+    }
+
+    if (!id) {
+      return res.status(400).json({
+        success: false,
+        error: 'id ou allFree requis',
+      });
+    }
+
+    const result = await removeDanglingImage(docker, String(id));
+    return res.status(result.success ? 200 : 400).json(result);
+  } catch (err) {
+    console.error('docker dangling-images remove error:', err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur à la suppression des images dangling',
     });
   }
 });
@@ -419,7 +471,7 @@ router.post('/container/:id/pull', async (req, res) => {
 });
 
 /**
- * GET /updates — Images Docker Hub officielles (library/*) vs digest distant
+ * GET /updates — Images Docker Hub (library/* + org/image) vs digest distant
  */
 router.get('/updates', async (req, res) => {
   try {
@@ -440,7 +492,7 @@ router.get('/updates', async (req, res) => {
 
     res.json({
       success: true,
-      source: 'docker.io/library',
+      source: 'docker.io',
       checkedAt: new Date().toISOString(),
       count: results.length,
       updateCount: results.filter((r) => r.updateAvailable).length,
@@ -456,7 +508,7 @@ router.get('/updates', async (req, res) => {
 });
 
 /**
- * POST /updates/:id — Pull image officielle + recreate compose
+ * POST /updates/:id — Pull image Docker Hub + recreate compose
  */
 router.post('/updates/:id', async (req, res) => {
   try {
@@ -472,7 +524,7 @@ router.post('/updates/:id', async (req, res) => {
     if (!isOfficialImage(imageName)) {
       return res.status(400).json({
         success: false,
-        error: 'Mises à jour limitées aux images officielles Docker Hub',
+        error: 'Mises à jour limitées aux images Docker Hub',
       });
     }
 

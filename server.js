@@ -27,6 +27,7 @@ const cronRoutes = require('./routes/cron');
 const filesRoutes = require('./routes/files');
 const notificationsRoutes = require('./routes/notifications');
 const logsRoutes = require('./routes/logs');
+const settingsRoutes = require('./routes/settings');
 
 const app = express();
 
@@ -88,6 +89,7 @@ app.use('/api/cron', cronRoutes);
 app.use('/api/files', filesRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/logs', logsRoutes);
+app.use('/api/settings', settingsRoutes);
 
 // 404
 app.use((_, res) => {
