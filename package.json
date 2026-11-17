@@ -10,6 +10,7 @@
     "docker:rebuild:nocache": "docker compose build --no-cache && docker compose up -d --force-recreate"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1117.0",
     "dockerode": "^4.0.2",
     "dotenv": "^17.3.1",
     "express": "^4.21.0",

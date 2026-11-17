@@ -8,6 +8,7 @@ const { METRICS_TIMEZONE } = require('../config');
 const {
   canReadHost,
   parseMeminfo,
+  parseSwap,
   parseCpuStat,
   parseDf,
   parseUptime,
@@ -16,10 +17,30 @@ const {
   formatBytes,
 } = require('../lib/host-metrics');
 const { getStorageOverview } = require('../lib/storage');
+const { getSettings } = require('../lib/settings');
 
 const router = express.Router();
 
 const VPS_METRICS_TABLE = 'vps_metrics';
+
+function summarizeMetricRows(rows, key) {
+  const vals = rows.map((r) => r[key]).filter((v) => v != null && !Number.isNaN(v));
+  if (!vals.length) return null;
+  const sum = vals.reduce((a, b) => a + b, 0);
+  return {
+    min: Math.min(...vals),
+    max: Math.max(...vals),
+    avg: Math.round(sum / vals.length),
+  };
+}
+
+function summarizeHistory(rows) {
+  return {
+    cpu: summarizeMetricRows(rows, 'cpu_percent'),
+    mem: summarizeMetricRows(rows, 'mem_percent'),
+    disk: summarizeMetricRows(rows, 'disk_percent'),
+  };
+}
 
 async function ensureMetricsTable(pool) {
   await pool.execute(`
@@ -121,7 +142,20 @@ router.get('/stats/history', async (req, res) => {
       disk_percent: r.disk_total > 0 ? Math.round((r.disk_used / r.disk_total) * 100) : 0,
     }));
 
-    res.json({ success: true, data });
+    const [lastRow] = await pool.execute(
+      `SELECT MAX(ts) AS last_ts FROM ${VPS_METRICS_TABLE}`,
+    );
+    const lastCollectedAt = lastRow[0]?.last_ts
+      ? new Date(lastRow[0].last_ts).toISOString()
+      : null;
+
+    res.json({
+      success: true,
+      data,
+      summary: summarizeHistory(data),
+      lastCollectedAt,
+      date: dateStr,
+    });
   } catch (err) {
     console.error('stats/history error:', err.message);
     res.status(500).json({
@@ -143,7 +177,7 @@ router.get('/stats', async (req, res) => {
       });
     }
 
-    const [mem, cpuPercent, disk, uptimeSeconds, topRamProcesses, host] =
+    const [mem, cpuPercent, disk, uptimeSeconds, topRamProcesses, host, swap, settings] =
       await Promise.all([
         Promise.resolve(parseMeminfo()),
         parseCpuStat(),
@@ -151,6 +185,8 @@ router.get('/stats', async (req, res) => {
         Promise.resolve(parseUptime()),
         Promise.resolve(parseTopRamProcesses(5)),
         Promise.resolve(parseHostInfo()),
+        Promise.resolve(parseSwap()),
+        getSettings(),
       ]);
 
     const totalMem = mem.total;
@@ -183,7 +219,13 @@ router.get('/stats', async (req, res) => {
           totalFormatted: formatBytes(diskTotal),
         },
         host,
+        swap,
         topRamProcesses,
+        thresholds: {
+          cpu: settings.vpsAlertCpuPercent ?? 90,
+          ram: settings.vpsAlertRamPercent ?? 90,
+          disk: settings.vpsAlertDiskPercent ?? 85,
+        },
       },
     });
   } catch (err) {

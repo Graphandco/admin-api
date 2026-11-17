@@ -10,7 +10,7 @@ const Docker = require('dockerode');
 const { DOCKER_SOCKET_PATH } = require('../config');
 const {
   getComposeContext,
-  shellQuote,
+  buildComposeCommand,
 } = require('../lib/compose');
 const { pullImage } = require('../lib/docker-pull');
 const { checkContainerImageUpdate, isOfficialImage } = require('../lib/image-updates');
@@ -23,11 +23,26 @@ const {
   removeDanglingImage,
   pruneFreeDanglingImages,
 } = require('../lib/dangling-images');
+const {
+  listDockerVolumes,
+  removeDockerVolume,
+  pruneUnusedDockerVolumes,
+} = require('../lib/docker-volumes');
 const { pruneBuilderCache } = require('../lib/storage');
+const { logAction } = require('../lib/activity-log');
 
 const execAsync = promisify(exec);
 const router = express.Router();
 const docker = new Docker({ socketPath: DOCKER_SOCKET_PATH });
+
+async function containerLabel(id) {
+  try {
+    const inspect = await docker.getContainer(id).inspect();
+    return (inspect.Name || '').replace(/^\//, '') || String(id).slice(0, 12);
+  } catch {
+    return String(id).slice(0, 12);
+  }
+}
 
 /** Image provenant d'un registry (host/repo:tag), pas une image locale simple */
 function isRegistryImageName(image) {
@@ -120,6 +135,17 @@ router.post('/orphans/remove', async (req, res) => {
     const results = await removeContainersByIds(docker, allowed);
     const removed = results.filter((r) => r.success).length;
     const failed = results.filter((r) => !r.success);
+    await logAction({
+      category: 'docker',
+      action: 'orphans.remove',
+      status: failed.length === 0 ? 'success' : 'error',
+      target: all ? 'all' : allowed.map((id) => id.slice(0, 12)).join(','),
+      summary: `${removed} conteneur(s) orphelin(s) supprimé(s)`,
+      detail: { removed, failed: failed.length },
+      error: failed.length
+        ? `${failed.length} suppression(s) en échec`
+        : null,
+    });
     res.json({
       success: failed.length === 0,
       removed,
@@ -130,6 +156,13 @@ router.post('/orphans/remove', async (req, res) => {
     });
   } catch (err) {
     console.error('docker orphans remove error:', err.message);
+    await logAction({
+      category: 'docker',
+      action: 'orphans.remove',
+      status: 'error',
+      summary: 'Échec suppression des orphelins',
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur à la suppression des orphelins',
@@ -163,6 +196,19 @@ router.post('/dangling-images/remove', async (req, res) => {
 
     if (allFree) {
       const result = await pruneFreeDanglingImages(docker);
+      await logAction({
+        category: 'docker',
+        action: 'dangling.prune',
+        status: result.success ? 'success' : 'error',
+        summary: result.success
+          ? `${result.removed || 0} image(s) dangling libre(s) supprimée(s)`
+          : 'Échec prune images dangling',
+        detail: {
+          removed: result.removed,
+          spaceReclaimedFormatted: result.spaceReclaimedFormatted,
+        },
+        error: result.error || null,
+      });
       return res.status(result.success ? 200 : 400).json(result);
     }
 
@@ -174,12 +220,125 @@ router.post('/dangling-images/remove', async (req, res) => {
     }
 
     const result = await removeDanglingImage(docker, String(id));
+    await logAction({
+      category: 'docker',
+      action: 'dangling.remove',
+      status: result.success ? 'success' : 'error',
+      target: result.removed || String(id).slice(0, 12),
+      summary: result.success
+        ? `Image dangling ${result.removed || id} supprimée`
+        : 'Échec suppression image dangling',
+      detail: { sizeFormatted: result.sizeFormatted },
+      error: result.error || null,
+    });
     return res.status(result.success ? 200 : 400).json(result);
   } catch (err) {
     console.error('docker dangling-images remove error:', err.message);
+    await logAction({
+      category: 'docker',
+      action: 'dangling.remove',
+      status: 'error',
+      summary: 'Échec suppression images dangling',
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur à la suppression des images dangling',
+    });
+  }
+});
+
+/**
+ * GET /volumes — volumes nommés + conteneurs attachés + bind mounts
+ */
+router.get('/volumes', async (req, res) => {
+  try {
+    const data = await listDockerVolumes(docker);
+    res.json({ success: true, ...data });
+  } catch (err) {
+    console.error('docker volumes error:', err.message);
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur lors de la liste des volumes',
+    });
+  }
+});
+
+/**
+ * POST /volumes/remove — supprimer un volume orphelin
+ * Body: { name: string }
+ */
+router.post('/volumes/remove', async (req, res) => {
+  try {
+    const { name } = req.body || {};
+    if (!name) {
+      return res.status(400).json({
+        success: false,
+        error: 'name requis',
+      });
+    }
+    const result = await removeDockerVolume(docker, String(name));
+    await logAction({
+      category: 'docker',
+      action: 'volume.remove',
+      status: result.success ? 'success' : 'error',
+      target: String(name),
+      summary: result.success
+        ? `Volume « ${name} » supprimé`
+        : `Échec suppression volume « ${name} »`,
+      detail: { sizeFormatted: result.sizeFormatted },
+      error: result.error || null,
+    });
+    return res.status(result.success ? 200 : 400).json(result);
+  } catch (err) {
+    console.error('docker volumes remove error:', err.message);
+    await logAction({
+      category: 'docker',
+      action: 'volume.remove',
+      status: 'error',
+      target: String(req.body?.name || ''),
+      summary: 'Échec suppression volume',
+      error: err.message,
+    });
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur à la suppression du volume',
+    });
+  }
+});
+
+/**
+ * POST /volumes/prune — supprimer tous les volumes non utilisés
+ */
+router.post('/volumes/prune', async (req, res) => {
+  try {
+    const result = await pruneUnusedDockerVolumes(docker);
+    await logAction({
+      category: 'docker',
+      action: 'volumes.prune',
+      status: result.success ? 'success' : 'error',
+      summary: result.success
+        ? `${result.removed || 0} volume(s) orphelin(s) pruned`
+        : 'Échec prune volumes',
+      detail: {
+        removed: result.removed,
+        spaceReclaimedFormatted: result.spaceReclaimedFormatted,
+      },
+      error: result.error || null,
+    });
+    return res.status(result.success ? 200 : 400).json(result);
+  } catch (err) {
+    console.error('docker volumes prune error:', err.message);
+    await logAction({
+      category: 'docker',
+      action: 'volumes.prune',
+      status: 'error',
+      summary: 'Échec prune volumes',
+      error: err.message,
+    });
+    res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur lors du prune des volumes',
     });
   }
 });
@@ -190,6 +349,15 @@ router.post('/dangling-images/remove', async (req, res) => {
 router.post('/builder-prune', async (req, res) => {
   try {
     const result = await pruneBuilderCache();
+    await logAction({
+      category: 'docker',
+      action: 'builder.prune',
+      status: 'success',
+      summary: `Cache de build vidé (${result.spaceReclaimedFormatted || '0 B'})`,
+      detail: {
+        spaceReclaimedFormatted: result.spaceReclaimedFormatted,
+      },
+    });
     res.json({
       success: true,
       spaceReclaimed: result.spaceReclaimed,
@@ -198,6 +366,13 @@ router.post('/builder-prune', async (req, res) => {
     });
   } catch (err) {
     console.error('docker builder-prune error:', err.message);
+    await logAction({
+      category: 'docker',
+      action: 'builder.prune',
+      status: 'error',
+      summary: 'Échec prune du build cache',
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur lors du prune du build cache',
@@ -296,16 +471,38 @@ router.get('/stats/:id', async (req, res) => {
  * POST /container/:id/start - Démarrer un conteneur
  */
 router.post('/container/:id/start', async (req, res) => {
+  const name = await containerLabel(req.params.id);
   try {
     const container = docker.getContainer(req.params.id);
     await container.start();
+    await logAction({
+      category: 'docker',
+      action: 'container.start',
+      target: name,
+      summary: `Conteneur « ${name} » démarré`,
+    });
     res.json({ success: true });
   } catch (err) {
     // 304 = déjà démarré
     if (err.statusCode === 304 || /already started/i.test(err.message || '')) {
+      await logAction({
+        category: 'docker',
+        action: 'container.start',
+        target: name,
+        summary: `Conteneur « ${name} » déjà démarré`,
+        detail: { alreadyStarted: true },
+      });
       return res.json({ success: true, alreadyStarted: true });
     }
     console.error('docker start error:', err.message);
+    await logAction({
+      category: 'docker',
+      action: 'container.start',
+      status: 'error',
+      target: name,
+      summary: `Échec démarrage « ${name} »`,
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur au démarrage du conteneur',
@@ -317,16 +514,38 @@ router.post('/container/:id/start', async (req, res) => {
  * POST /container/:id/stop - Arrêter un conteneur
  */
 router.post('/container/:id/stop', async (req, res) => {
+  const name = await containerLabel(req.params.id);
   try {
     const container = docker.getContainer(req.params.id);
     await container.stop();
+    await logAction({
+      category: 'docker',
+      action: 'container.stop',
+      target: name,
+      summary: `Conteneur « ${name} » arrêté`,
+    });
     res.json({ success: true });
   } catch (err) {
     // 304 = déjà arrêté
     if (err.statusCode === 304 || /already stopped/i.test(err.message || '')) {
+      await logAction({
+        category: 'docker',
+        action: 'container.stop',
+        target: name,
+        summary: `Conteneur « ${name} » déjà arrêté`,
+        detail: { alreadyStopped: true },
+      });
       return res.json({ success: true, alreadyStopped: true });
     }
     console.error('docker stop error:', err.message);
+    await logAction({
+      category: 'docker',
+      action: 'container.stop',
+      status: 'error',
+      target: name,
+      summary: `Échec arrêt « ${name} »`,
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur à l\'arrêt du conteneur',
@@ -338,12 +557,27 @@ router.post('/container/:id/stop', async (req, res) => {
  * POST /container/:id/restart - Redémarrer un conteneur
  */
 router.post('/container/:id/restart', async (req, res) => {
+  const name = await containerLabel(req.params.id);
   try {
     const container = docker.getContainer(req.params.id);
     await container.restart();
+    await logAction({
+      category: 'docker',
+      action: 'container.restart',
+      target: name,
+      summary: `Conteneur « ${name} » redémarré`,
+    });
     res.json({ success: true });
   } catch (err) {
     console.error('docker restart error:', err.message);
+    await logAction({
+      category: 'docker',
+      action: 'container.restart',
+      status: 'error',
+      target: name,
+      summary: `Échec redémarrage « ${name} »`,
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur au redémarrage du conteneur',
@@ -355,12 +589,27 @@ router.post('/container/:id/restart', async (req, res) => {
  * POST /container/:id/remove - Supprimer un conteneur
  */
 router.post('/container/:id/remove', async (req, res) => {
+  const name = await containerLabel(req.params.id);
   try {
     const container = docker.getContainer(req.params.id);
     await container.remove({ force: true });
+    await logAction({
+      category: 'docker',
+      action: 'container.remove',
+      target: name,
+      summary: `Conteneur « ${name} » supprimé`,
+    });
     res.json({ success: true });
   } catch (err) {
     console.error('docker remove error:', err.message);
+    await logAction({
+      category: 'docker',
+      action: 'container.remove',
+      status: 'error',
+      target: name,
+      summary: `Échec suppression « ${name} »`,
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur à la suppression du conteneur',
@@ -372,10 +621,12 @@ router.post('/container/:id/remove', async (req, res) => {
  * POST /container/:id/compose - Démarrer via docker compose up
  */
 router.post('/container/:id/compose', async (req, res) => {
+  const name = await containerLabel(req.params.id);
   try {
     const container = docker.getContainer(req.params.id);
     const inspect = await container.inspect();
-    const { project, service, baseDir } = getComposeContext(inspect);
+    const ctx = getComposeContext(inspect);
+    const { project, service, baseDir } = ctx;
     if (!project || !service || !baseDir) {
       return res.status(400).json({
         success: false,
@@ -389,15 +640,29 @@ router.post('/container/:id/compose', async (req, res) => {
       });
     }
     const cmd = [
-      `cd ${shellQuote(baseDir)}`,
-      `docker compose -p ${shellQuote(project)} down`,
-      `docker compose -p ${shellQuote(project)} up -d ${shellQuote(service)}`,
+      buildComposeCommand(ctx, ['down']),
+      buildComposeCommand(ctx, ['up', '-d', service]),
     ].join(' && ');
     await execAsync(cmd, { timeout: 180000, maxBuffer: 2 * 1024 * 1024 });
+    await logAction({
+      category: 'docker',
+      action: 'container.compose',
+      target: name,
+      summary: `Compose up « ${project}/${service} »`,
+      detail: { project, service },
+    });
     res.json({ success: true });
   } catch (err) {
     console.error('docker compose up error:', err.message);
     const detail = [err.message, err.stderr].filter(Boolean).join(' — ');
+    await logAction({
+      category: 'docker',
+      action: 'container.compose',
+      status: 'error',
+      target: name,
+      summary: `Échec compose up « ${name} »`,
+      error: detail,
+    });
     res.status(500).json({
       success: false,
       error: detail || 'Erreur lors du démarrage compose',
@@ -406,20 +671,15 @@ router.post('/container/:id/compose', async (req, res) => {
 });
 
 /**
- * POST /container/:id/build - Build (via docker compose)
+ * POST /container/:id/recreate — docker compose up -d --force-recreate (service seul)
  */
-router.post('/container/:id/build', async (req, res) => {
+router.post('/container/:id/recreate', async (req, res) => {
+  const name = await containerLabel(req.params.id);
   try {
     const container = docker.getContainer(req.params.id);
     const inspect = await container.inspect();
-    const imageName = inspect.Config?.Image || '';
-    if (isRegistryImageName(imageName)) {
-      return res.status(400).json({
-        success: false,
-        error: 'Image registry : utiliser Pull au lieu de Build',
-      });
-    }
-    const { project, service, baseDir } = getComposeContext(inspect);
+    const ctx = getComposeContext(inspect);
+    const { project, service, baseDir } = ctx;
     if (!project || !service || !baseDir) {
       return res.status(400).json({
         success: false,
@@ -432,12 +692,91 @@ router.post('/container/:id/build', async (req, res) => {
         error: `Répertoire compose introuvable: ${baseDir}`,
       });
     }
-    const cmd = `cd ${shellQuote(baseDir)} && docker compose -p ${shellQuote(project)} build ${shellQuote(service)}`;
+    const cmd = buildComposeCommand(ctx, [
+      'up',
+      '-d',
+      '--force-recreate',
+      '--pull',
+      'never',
+      service,
+    ]);
+    await execAsync(cmd, { timeout: 180000, maxBuffer: 2 * 1024 * 1024 });
+    await logAction({
+      category: 'docker',
+      action: 'container.recreate',
+      target: name,
+      summary: `Recreate « ${project}/${service} »`,
+      detail: { project, service },
+    });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('docker compose force-recreate error:', err.message);
+    const detail = [err.message, err.stderr].filter(Boolean).join(' — ');
+    await logAction({
+      category: 'docker',
+      action: 'container.recreate',
+      status: 'error',
+      target: name,
+      summary: `Échec recreate « ${name} »`,
+      error: detail,
+    });
+    res.status(500).json({
+      success: false,
+      error: detail || 'Erreur lors du force-recreate',
+    });
+  }
+});
+
+/**
+ * POST /container/:id/build - Build (via docker compose)
+ */
+router.post('/container/:id/build', async (req, res) => {
+  const name = await containerLabel(req.params.id);
+  try {
+    const container = docker.getContainer(req.params.id);
+    const inspect = await container.inspect();
+    const imageName = inspect.Config?.Image || '';
+    if (isRegistryImageName(imageName)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Image registry : utiliser Pull au lieu de Build',
+      });
+    }
+    const ctx = getComposeContext(inspect);
+    const { project, service, baseDir } = ctx;
+    if (!project || !service || !baseDir) {
+      return res.status(400).json({
+        success: false,
+        error: 'Conteneur non géré par docker compose ou labels manquants',
+      });
+    }
+    if (!fs.existsSync(baseDir)) {
+      return res.status(400).json({
+        success: false,
+        error: `Répertoire compose introuvable: ${baseDir}`,
+      });
+    }
+    const cmd = buildComposeCommand(ctx, ['build', service]);
     await execAsync(cmd, { timeout: 300000, maxBuffer: 4 * 1024 * 1024 });
+    await logAction({
+      category: 'docker',
+      action: 'container.build',
+      target: name,
+      summary: `Build « ${project}/${service} »`,
+      detail: { project, service },
+    });
     res.json({ success: true });
   } catch (err) {
     console.error('docker build error:', err.message);
     const detail = [err.message, err.stderr].filter(Boolean).join(' — ');
+    await logAction({
+      category: 'docker',
+      action: 'container.build',
+      status: 'error',
+      target: name,
+      summary: `Échec build « ${name} »`,
+      error: detail,
+    });
     res.status(500).json({
       success: false,
       error: detail || 'Erreur lors du build',
@@ -449,6 +788,7 @@ router.post('/container/:id/build', async (req, res) => {
  * POST /container/:id/pull - Pull de l'image (registry)
  */
 router.post('/container/:id/pull', async (req, res) => {
+  const name = await containerLabel(req.params.id);
   try {
     const container = docker.getContainer(req.params.id);
     const inspect = await container.inspect();
@@ -460,9 +800,24 @@ router.post('/container/:id/pull', async (req, res) => {
       });
     }
     await pullImage(imageName);
+    await logAction({
+      category: 'docker',
+      action: 'container.pull',
+      target: name,
+      summary: `Pull image « ${imageName} »`,
+      detail: { image: imageName },
+    });
     res.json({ success: true, image: imageName });
   } catch (err) {
     console.error('docker pull error:', err.message);
+    await logAction({
+      category: 'docker',
+      action: 'container.pull',
+      status: 'error',
+      target: name,
+      summary: `Échec pull « ${name} »`,
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur lors du pull',
@@ -511,6 +866,7 @@ router.get('/updates', async (req, res) => {
  * POST /updates/:id — Pull image Docker Hub + recreate compose
  */
 router.post('/updates/:id', async (req, res) => {
+  const name = await containerLabel(req.params.id);
   try {
     const container = docker.getContainer(req.params.id);
     const inspect = await container.inspect();
@@ -532,10 +888,14 @@ router.post('/updates/:id', async (req, res) => {
 
     const ctx = getComposeContext(inspect);
     if (ctx.project && ctx.service && ctx.baseDir && fs.existsSync(ctx.baseDir)) {
-      const cmd = [
-        `cd ${shellQuote(ctx.baseDir)}`,
-        `docker compose -p ${shellQuote(ctx.project)} up -d --force-recreate --pull never ${shellQuote(ctx.service)}`,
-      ].join(' && ');
+      const cmd = buildComposeCommand(ctx, [
+        'up',
+        '-d',
+        '--force-recreate',
+        '--pull',
+        'never',
+        ctx.service,
+      ]);
       await execAsync(cmd, { timeout: 300000, maxBuffer: 4 * 1024 * 1024 });
       try {
         const { refreshKind } = require('../lib/update-checks');
@@ -543,6 +903,17 @@ router.post('/updates/:id', async (req, res) => {
       } catch (refreshErr) {
         console.warn('docker update: refresh counts failed:', refreshErr.message);
       }
+      await logAction({
+        category: 'docker',
+        action: 'image.update',
+        target: name,
+        summary: `Image mise à jour « ${imageName} »`,
+        detail: {
+          image: imageName,
+          project: ctx.project,
+          service: ctx.service,
+        },
+      });
       return res.json({
         success: true,
         image: imageName,
@@ -552,6 +923,15 @@ router.post('/updates/:id', async (req, res) => {
       });
     }
 
+    await logAction({
+      category: 'docker',
+      action: 'image.update',
+      status: 'error',
+      target: name,
+      summary: `Pull « ${imageName} » sans recreate compose`,
+      detail: { image: imageName, pulled: true },
+      error: 'Recreate automatique impossible (pas de labels compose)',
+    });
     return res.status(400).json({
       success: false,
       error:
@@ -562,6 +942,14 @@ router.post('/updates/:id', async (req, res) => {
   } catch (err) {
     console.error('docker update apply error:', err.message);
     const detail = [err.message, err.stderr].filter(Boolean).join(' — ');
+    await logAction({
+      category: 'docker',
+      action: 'image.update',
+      status: 'error',
+      target: name,
+      summary: `Échec mise à jour image « ${name} »`,
+      error: detail,
+    });
     res.status(500).json({
       success: false,
       error: detail || 'Erreur lors de la mise à jour',

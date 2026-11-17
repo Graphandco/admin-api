@@ -46,9 +46,9 @@ router.post('/refresh', async (req, res) => {
       const data = await getStoredCounts();
       return res.json({ success: true, refreshed: result, data });
     }
-    await refreshAll();
+    const refreshed = await refreshAll();
     const data = await getStoredCounts();
-    res.json({ success: true, data });
+    res.json({ success: true, data, refreshed });
   } catch (err) {
     console.error('notifications refresh error:', err.message);
     res.status(err.status || 500).json({

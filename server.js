@@ -28,6 +28,11 @@ const filesRoutes = require('./routes/files');
 const notificationsRoutes = require('./routes/notifications');
 const logsRoutes = require('./routes/logs');
 const settingsRoutes = require('./routes/settings');
+const seaweedfsRoutes = require('./routes/seaweedfs');
+const appsRoutes = require('./routes/apps');
+const alertsRoutes = require('./routes/alerts');
+const panelDevRoutes = require('./routes/panel-dev');
+const activityRoutes = require('./routes/activity');
 
 const app = express();
 
@@ -90,6 +95,11 @@ app.use('/api/files', filesRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/logs', logsRoutes);
 app.use('/api/settings', settingsRoutes);
+app.use('/api/seaweedfs', seaweedfsRoutes);
+app.use('/api/apps', appsRoutes);
+app.use('/api/alerts', alertsRoutes);
+app.use('/api/panel-dev', panelDevRoutes);
+app.use('/api/activity', activityRoutes);
 
 // 404
 app.use((_, res) => {
@@ -110,5 +120,11 @@ app.listen(PORT, '0.0.0.0', () => {
     startUpdateChecksScheduler();
   } catch (err) {
     console.error('Failed to start update-checks scheduler:', err.message);
+  }
+  try {
+    const { startDockerEventsActivity } = require('./lib/docker-events-activity');
+    startDockerEventsActivity();
+  } catch (err) {
+    console.error('Failed to start docker-events activity:', err.message);
   }
 });

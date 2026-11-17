@@ -20,6 +20,9 @@ services:
       - /:/hostfs:ro
       # Édition fichiers / compose (file manager + registry deploy) — overlay rw
       - /var/www/docker-stack:/hostfs/var/www/docker-stack:rw
+      # Même chemin hôte dans le conteneur : env_file / .env résolus via
+      # --project-directory /var/www/... (sinon stat échoue sous /hostfs seul)
+      - /var/www/docker-stack:/var/www/docker-stack:rw
     networks:
       - web-network
     environment:
@@ -36,8 +39,6 @@ services:
       - WP_CLI_CONTAINER=${WP_CLI_CONTAINER:-wordpress-wpcli}
       - RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-}
       - RESTIC_PASSWORD=${RESTIC_PASSWORD:-}
-      - DEPLOY_RUNNER_IMAGE=${DEPLOY_RUNNER_IMAGE:-deploy-runner}
-      - GH_TOKEN=${GH_TOKEN:-}
       - CADDY_ADMIN_URL=${CADDY_ADMIN_URL:-http://caddy:2019}
       - CADDY_CONTAINER_NAME=${CADDY_CONTAINER_NAME:-caddy}
       - CADDY_LOG_DIR=${CADDY_LOG_DIR:-/var/log/caddy}

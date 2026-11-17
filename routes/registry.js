@@ -9,6 +9,7 @@ const {
   DOCKER_REGISTRY_PASSWORD,
   DOCKER_REGISTRY_LABEL,
 } = require('../config');
+const { logAction } = require('../lib/activity-log');
 
 const router = express.Router();
 
@@ -494,8 +495,27 @@ router.delete('/manifest', async (req, res) => {
             ? [tag]
             : [],
     });
+    await logAction({
+      category: 'registry',
+      action: 'manifest.delete',
+      target: `${repository}${tag ? `:${tag}` : ''}`,
+      summary: `Manifeste registry supprimé « ${repository} »`,
+      detail: {
+        digest: digest.slice(0, 19) + '…',
+        affectedTags:
+          affectedTags.length > 0 ? affectedTags : tag ? [tag] : [],
+      },
+    });
   } catch (err) {
     console.error('registry delete:', err.message);
+    await logAction({
+      category: 'registry',
+      action: 'manifest.delete',
+      status: 'error',
+      target: String(req.body?.repository || ''),
+      summary: 'Échec suppression manifeste registry',
+      error: err.message,
+    });
     res.status(err.status && err.status < 500 ? err.status : 502).json({
       success: false,
       error: err.message || 'Erreur lors de la suppression',
@@ -529,9 +549,24 @@ router.post('/gc', async (req, res) => {
       dryRun,
       output: [stdout, stderr].filter(Boolean).join('\n').trim(),
     });
+    await logAction({
+      category: 'registry',
+      action: dryRun ? 'gc.dry_run' : 'gc.run',
+      target: REGISTRY_CONTAINER,
+      summary: dryRun
+        ? 'Garbage collect registry (dry-run)'
+        : 'Garbage collect registry exécuté',
+    });
   } catch (err) {
     console.error('registry gc:', err.message);
     const detail = [err.message, err.stderr, err.stdout].filter(Boolean).join(' — ');
+    await logAction({
+      category: 'registry',
+      action: 'gc.run',
+      status: 'error',
+      summary: 'Échec garbage collect registry',
+      error: detail,
+    });
     res.status(500).json({
       success: false,
       error: detail || 'Erreur lors du garbage collect',

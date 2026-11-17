@@ -3,6 +3,7 @@
  */
 const express = require('express');
 const { getPool } = require('../lib/db');
+const { logAction } = require('../lib/activity-log');
 
 const router = express.Router();
 
@@ -145,9 +146,24 @@ router.post('/', async (req, res) => {
       'SELECT id, name, company, email, website, phone, adresse, post_code, city, payment_date, annual_cost, creation_cost, invoice FROM clients WHERE id = ?',
       [result.insertId]
     );
-    res.status(201).json({ success: true, client: rowToClient(rows[0]) });
+    const client = rowToClient(rows[0]);
+    await logAction({
+      category: 'clients',
+      action: 'client.create',
+      target: client.name || String(client.id),
+      summary: `Client créé « ${client.name || client.id} »`,
+      detail: { id: client.id },
+    });
+    res.status(201).json({ success: true, client });
   } catch (err) {
     console.error('clients create error:', err.message);
+    await logAction({
+      category: 'clients',
+      action: 'client.create',
+      status: 'error',
+      summary: 'Échec création client',
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur lors de la création du client',
@@ -191,9 +207,25 @@ router.put('/:id', async (req, res) => {
       'SELECT id, name, company, email, website, phone, adresse, post_code, city, payment_date, annual_cost, creation_cost, invoice FROM clients WHERE id = ?',
       [req.params.id]
     );
-    res.json({ success: true, client: rowToClient(rows[0]) });
+    const client = rowToClient(rows[0]);
+    await logAction({
+      category: 'clients',
+      action: 'client.update',
+      target: client.name || String(client.id),
+      summary: `Client modifié « ${client.name || client.id} »`,
+      detail: { id: client.id },
+    });
+    res.json({ success: true, client });
   } catch (err) {
     console.error('clients update error:', err.message);
+    await logAction({
+      category: 'clients',
+      action: 'client.update',
+      status: 'error',
+      target: String(req.params.id),
+      summary: 'Échec modification client',
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur lors de la modification du client',
@@ -207,13 +239,33 @@ router.put('/:id', async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     const pool = getPool();
+    const [existing] = await pool.query(
+      'SELECT id, name FROM clients WHERE id = ?',
+      [req.params.id],
+    );
     const [result] = await pool.query('DELETE FROM clients WHERE id = ?', [req.params.id]);
     if (result.affectedRows === 0) {
       return res.status(404).json({ success: false, error: 'Client introuvable' });
     }
+    const name = existing[0]?.name || req.params.id;
+    await logAction({
+      category: 'clients',
+      action: 'client.delete',
+      target: name,
+      summary: `Client supprimé « ${name} »`,
+      detail: { id: req.params.id },
+    });
     res.json({ success: true });
   } catch (err) {
     console.error('clients delete error:', err.message);
+    await logAction({
+      category: 'clients',
+      action: 'client.delete',
+      status: 'error',
+      target: String(req.params.id),
+      summary: 'Échec suppression client',
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur lors de la suppression du client',

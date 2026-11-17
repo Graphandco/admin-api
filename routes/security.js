@@ -1,5 +1,5 @@
 /**
- * Sécurité VPS — Fail2Ban + UFW (lecture seule via /hostfs)
+ * Sécurité VPS — Fail2Ban + Firewall Docker (DOCKER-USER)
  */
 const express = require('express');
 const fs = require('fs');
@@ -7,6 +7,7 @@ const path = require('path');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 const { DOCKER_SOCKET_PATH } = require('../config');
+const { logAction } = require('../lib/activity-log');
 
 const execFileAsync = promisify(execFile);
 const router = express.Router();
@@ -16,10 +17,7 @@ const HOST_PROC = '/hostproc';
 const F2B_DB = path.join(HOST_FS, 'var/lib/fail2ban/fail2ban.sqlite3');
 const F2B_JAIL_D = path.join(HOST_FS, 'etc/fail2ban/jail.d');
 const F2B_JAIL_CONF = path.join(HOST_FS, 'etc/fail2ban/jail.conf');
-const UFW_CONF = path.join(HOST_FS, 'etc/ufw/ufw.conf');
-const UFW_DEFAULT = path.join(HOST_FS, 'etc/default/ufw');
-const UFW_USER_RULES = path.join(HOST_FS, 'etc/ufw/user.rules');
-const UFW_USER6_RULES = path.join(HOST_FS, 'etc/ufw/user6.rules');
+const IPTABLES_RULES_V4 = path.join(HOST_FS, 'etc/iptables/rules.v4');
 
 const APT_PKG_RE = /^[a-zA-Z0-9][a-zA-Z0-9+._-]*$/;
 const APT_UPGRADE_TIMEOUT_MS = 15 * 60 * 1000;
@@ -118,8 +116,21 @@ function parseBool(v) {
 
 async function querySqlite(sql) {
   const tmp = `/tmp/fail2ban-ro-${process.pid}.sqlite3`;
+  const tmpWal = `${tmp}-wal`;
+  const tmpShm = `${tmp}-shm`;
   try {
     fs.copyFileSync(F2B_DB, tmp);
+    // WAL : sans -wal/-shm la copie peut être vide / périmée
+    for (const [src, dest] of [
+      [`${F2B_DB}-wal`, tmpWal],
+      [`${F2B_DB}-shm`, tmpShm],
+    ]) {
+      try {
+        if (fs.existsSync(src)) fs.copyFileSync(src, dest);
+      } catch {
+        /* optional */
+      }
+    }
     fs.chmodSync(tmp, 0o644);
   } catch (err) {
     throw new Error(`Impossible de lire la base Fail2Ban: ${err.message}`);
@@ -133,10 +144,12 @@ async function querySqlite(sql) {
     if (!stdout.trim()) return [];
     return JSON.parse(stdout);
   } finally {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      /* ignore */
+    for (const f of [tmp, tmpWal, tmpShm]) {
+      try {
+        fs.unlinkSync(f);
+      } catch {
+        /* ignore */
+      }
     }
   }
 }
@@ -170,6 +183,7 @@ router.get('/fail2ban', async (req, res) => {
     let dbJails = [];
     let activeBans = [];
     let recentBans = [];
+    let bans24hRows = [];
     let dbError = null;
 
     if (fs.existsSync(F2B_DB)) {
@@ -189,6 +203,12 @@ router.get('/fail2ban', async (req, res) => {
            ORDER BY timeofban DESC
            LIMIT 50`,
         );
+        bans24hRows = await querySqlite(
+          `SELECT jail, COUNT(*) AS cnt
+           FROM bans
+           WHERE timeofban > ${now - 86400}
+           GROUP BY jail`,
+        );
       } catch (err) {
         dbError = err.message;
       }
@@ -202,6 +222,14 @@ router.get('/fail2ban', async (req, res) => {
     const bansByJail = {};
     for (const b of activeBans) {
       bansByJail[b.jail] = (bansByJail[b.jail] || 0) + 1;
+    }
+
+    const bans24hByJail = {};
+    let bans24hTotal = 0;
+    for (const row of bans24hRows) {
+      const cnt = Number(row.cnt) || 0;
+      bans24hByJail[row.jail] = cnt;
+      bans24hTotal += cnt;
     }
 
     const jails = [...jailNames]
@@ -221,6 +249,7 @@ router.get('/fail2ban', async (req, res) => {
           findtime: conf.findtime || null,
           bantime: conf.bantime || null,
           bannedCount: bansByJail[name] || 0,
+          bans24h: bans24hByJail[name] || 0,
         };
       })
       .filter((j) => j.enabled || j.bannedCount > 0 || dbJails.some((d) => d.name === j.name));
@@ -249,6 +278,8 @@ router.get('/fail2ban', async (req, res) => {
         dbError,
         jailCount: jails.length,
         activeBanCount: activeBans.length,
+        bans24hTotal,
+        bans24hByJail,
         jails,
         activeBans: activeBans.map(mapBan),
         recentBans: recentBans.map(mapBan),
@@ -263,70 +294,102 @@ router.get('/fail2ban', async (req, res) => {
   }
 });
 
-function parseUfwConf(content) {
-  const out = { enabled: false, logLevel: null };
-  if (!content) return out;
-  for (const line of content.split('\n')) {
-    const m = line.match(/^\s*([A-Z_]+)\s*=\s*(.+)\s*$/);
-    if (!m) continue;
-    if (m[1] === 'ENABLED') out.enabled = m[2].trim().toLowerCase() === 'yes';
-    if (m[1] === 'LOGLEVEL') out.logLevel = m[2].trim();
-  }
-  return out;
-}
+const F2B_JAIL_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const F2B_IP_RE =
+  /^(?:(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4})$/;
 
-function parseUfwDefaults(content) {
-  const out = {
-    ipv6: null,
-    defaultInput: null,
-    defaultOutput: null,
-    defaultForward: null,
+/**
+ * fail2ban-client sur l’hôte via nsenter (même pattern que iptables).
+ */
+async function runHostFail2banClient(args) {
+  const { stdout, stderr } = await execFileAsync(
+    'docker',
+    [
+      'run',
+      '--rm',
+      '--privileged',
+      '--pid=host',
+      'alpine:3.20',
+      'nsenter',
+      '--target',
+      '1',
+      '--mount',
+      '--uts',
+      '--ipc',
+      '--net',
+      '--',
+      'fail2ban-client',
+      ...args,
+    ],
+    {
+      timeout: 30000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: {
+        PATH:
+          process.env.PATH ||
+          '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        DOCKER_HOST: `unix://${DOCKER_SOCKET_PATH}`,
+      },
+    },
+  );
+  return {
+    stdout: (stdout || '').trim(),
+    stderr: (stderr || '').trim(),
   };
-  if (!content) return out;
-  for (const line of content.split('\n')) {
-    const m = line.match(/^\s*([A-Z_]+)\s*=\s*"?([^"#]+)"?/);
-    if (!m) continue;
-    const key = m[1];
-    const val = m[2].trim();
-    if (key === 'IPV6') out.ipv6 = val.toLowerCase() === 'yes';
-    if (key === 'DEFAULT_INPUT_POLICY') out.defaultInput = val;
-    if (key === 'DEFAULT_OUTPUT_POLICY') out.defaultOutput = val;
-    if (key === 'DEFAULT_FORWARD_POLICY') out.defaultForward = val;
-  }
-  return out;
 }
 
 /**
- * Parse lines like:
- * ### tuple ### allow tcp 2222 0.0.0.0/0 any 0.0.0.0/0 in
+ * POST /api/security/fail2ban/unban — { jail, ip }
  */
-function parseUfwTuples(content, family) {
-  if (!content) return [];
-  const rules = [];
-  for (const line of content.split('\n')) {
-    const m = line.match(
-      /^### tuple ###\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)/,
-    );
-    if (!m) continue;
-    const [, action, protocol, toPort, toAddr, fromPort, fromAddr, direction] = m;
-    rules.push({
-      family,
-      action,
-      protocol,
-      port: toPort === 'any' ? null : toPort,
-      to: toAddr,
-      fromPort: fromPort === 'any' ? null : fromPort,
-      from: fromAddr,
-      direction,
+router.post('/fail2ban/unban', async (req, res) => {
+  try {
+    const jail = String(req.body?.jail || '').trim();
+    const ip = String(req.body?.ip || '').trim();
+    if (!F2B_JAIL_RE.test(jail)) {
+      return res.status(400).json({ success: false, error: 'Jail invalide' });
+    }
+    if (!F2B_IP_RE.test(ip)) {
+      return res.status(400).json({ success: false, error: 'IP invalide' });
+    }
+    const { stdout, stderr } = await runHostFail2banClient([
+      'set',
+      jail,
+      'unbanip',
+      ip,
+    ]);
+    await logAction({
+      category: 'security',
+      action: 'fail2ban.unban',
+      target: ip,
+      summary: `Fail2Ban unban ${ip} (${jail})`,
+      detail: { jail, ip },
+    });
+    res.json({
+      success: true,
+      data: { jail, ip, stdout, stderr },
+    });
+  } catch (err) {
+    const detail = (err.stderr || err.message || '').toString().slice(0, 400);
+    console.error('security fail2ban unban error:', detail);
+    await logAction({
+      category: 'security',
+      action: 'fail2ban.unban',
+      status: 'error',
+      target: String(req.body?.ip || ''),
+      summary: 'Échec unban Fail2Ban',
+      error: detail,
+    });
+    res.status(500).json({
+      success: false,
+      error: detail || 'Échec unban Fail2Ban',
     });
   }
-  return rules;
-}
+});
 
 /**
- * GET /api/security/ufw
+ * POST /api/security/fail2ban/unban-all — débannit toutes les IPs actives
  */
-router.get('/ufw', async (req, res) => {
+router.post('/fail2ban/unban-all', async (req, res) => {
   try {
     if (!canReadHost()) {
       return res.status(503).json({
@@ -335,44 +398,318 @@ router.get('/ufw', async (req, res) => {
       });
     }
 
-    const confExists = fs.existsSync(UFW_CONF);
-    const binaryExists =
-      fs.existsSync(path.join(HOST_FS, 'usr/sbin/ufw')) ||
-      fs.existsSync(path.join(HOST_FS, 'usr/bin/ufw'));
+    let activeBans = [];
+    if (fs.existsSync(F2B_DB)) {
+      const now = Math.floor(Date.now() / 1000);
+      activeBans = await querySqlite(
+        `SELECT ip, jail FROM bips
+         WHERE bantime < 0 OR (timeofban + bantime) > ${now}
+         ORDER BY timeofban DESC
+         LIMIT 500`,
+      );
+    }
 
-    const conf = parseUfwConf(readText(UFW_CONF));
-    const defaults = parseUfwDefaults(readText(UFW_DEFAULT));
-    const rules = [
-      ...parseUfwTuples(readText(UFW_USER_RULES), 'ipv4'),
-      ...parseUfwTuples(readText(UFW_USER6_RULES), 'ipv6'),
-    ];
+    if (activeBans.length === 0) {
+      return res.json({
+        success: true,
+        data: { unbanned: 0, results: [] },
+      });
+    }
 
-    // UFW service is inactive if package removed; conf may still say ENABLED=yes
-    const active = binaryExists && conf.enabled && isProcessRunning('ufw');
+    const results = [];
+    let unbanned = 0;
+    for (const ban of activeBans) {
+      const jail = String(ban.jail || '').trim();
+      const ip = String(ban.ip || '').trim();
+      if (!F2B_JAIL_RE.test(jail) || !F2B_IP_RE.test(ip)) {
+        results.push({ jail, ip, ok: false, error: 'Paramètres invalides' });
+        continue;
+      }
+      try {
+        const { stdout, stderr } = await runHostFail2banClient([
+          'set',
+          jail,
+          'unbanip',
+          ip,
+        ]);
+        unbanned += 1;
+        results.push({ jail, ip, ok: true, stdout, stderr });
+      } catch (err) {
+        const detail = (err.stderr || err.message || '').toString().slice(0, 200);
+        results.push({ jail, ip, ok: false, error: detail });
+      }
+    }
+
+    res.json({
+      success: true,
+      data: { unbanned, total: activeBans.length, results },
+    });
+    await logAction({
+      category: 'security',
+      action: 'fail2ban.unban_all',
+      summary: `Fail2Ban unban-all : ${unbanned}/${activeBans.length}`,
+      detail: { unbanned, total: activeBans.length },
+    });
+  } catch (err) {
+    const detail = (err.stderr || err.message || '').toString().slice(0, 400);
+    console.error('security fail2ban unban-all error:', detail);
+    await logAction({
+      category: 'security',
+      action: 'fail2ban.unban_all',
+      status: 'error',
+      summary: 'Échec unban-all Fail2Ban',
+      error: detail,
+    });
+    res.status(500).json({
+      success: false,
+      error: detail || 'Échec unban-all Fail2Ban',
+    });
+  }
+});
+
+function parseIptablesNum(raw) {
+  if (raw == null) return 0;
+  const s = String(raw).trim().toUpperCase();
+  const m = s.match(/^([\d.]+)([KMG])?$/);
+  if (!m) return Number(s) || 0;
+  const n = parseFloat(m[1]);
+  const u = m[2];
+  if (u === 'K') return Math.round(n * 1e3);
+  if (u === 'M') return Math.round(n * 1e6);
+  if (u === 'G') return Math.round(n * 1e9);
+  return Math.round(n);
+}
+
+/**
+ * Parse `iptables -L DOCKER-USER -n -v --line-numbers`
+ */
+function parseDockerUserList(stdout) {
+  const rules = [];
+  if (!stdout) return rules;
+  for (const line of stdout.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || /^Chain\s/i.test(trimmed) || /^num\s/i.test(trimmed) || /^pkts\s/i.test(trimmed)) {
+      continue;
+    }
+    // num pkts bytes target prot opt in out source destination [extra...]
+    const m = trimmed.match(
+      /^(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/,
+    );
+    if (!m) continue;
+    const [, num, pkts, bytes, target, protocol, inIface, outIface, source, destination, extraRaw] =
+      m;
+    const extra = (extraRaw || '').trim();
+    const portsMatch =
+      extra.match(/multiport\s+dports\s+(\S+)/i) ||
+      extra.match(/dpt[s]?:(\S+)/i) ||
+      extra.match(/dport\s+(\S+)/i);
+    const ctstateMatch = extra.match(/ctstate\s+(\S+)/i);
+    rules.push({
+      index: Number(num),
+      packets: parseIptablesNum(pkts),
+      packetsLabel: pkts,
+      bytes: parseIptablesNum(bytes),
+      bytesLabel: bytes,
+      target,
+      protocol:
+        protocol === '0' || protocol === 'all'
+          ? 'all'
+          : protocol === '6'
+            ? 'tcp'
+            : protocol === '17'
+              ? 'udp'
+              : protocol,
+      in: inIface,
+      out: outIface,
+      source,
+      destination,
+      ports: portsMatch ? portsMatch[1] : null,
+      ctstate: ctstateMatch ? ctstateMatch[1] : null,
+      extra: extra || null,
+    });
+  }
+  return rules;
+}
+
+function summarizeDockerUserRules(rules) {
+  const ports = new Set();
+  let fail2banHook = false;
+  let hasEstablished = false;
+  let hasDns = false;
+  let hasBridgeAccept = false;
+  let hasFinalDrop = false;
+
+  for (const r of rules) {
+    if (/^f2b-/i.test(r.target)) fail2banHook = true;
+    if (r.ctstate && /ESTABLISHED/i.test(r.ctstate)) hasEstablished = true;
+    if (r.ports) {
+      for (const p of String(r.ports).split(',')) {
+        const port = p.trim();
+        if (port) ports.add(port);
+        if (port === '53') hasDns = true;
+      }
+    }
+    if (
+      r.target === 'ACCEPT' &&
+      (r.in === 'br+' ||
+        r.out === 'br+' ||
+        r.in === 'docker0' ||
+        r.out === 'docker0')
+    ) {
+      hasBridgeAccept = true;
+    }
+  }
+
+  const last = rules[rules.length - 1];
+  if (last && last.target === 'DROP') hasFinalDrop = true;
+
+  return {
+    allowPorts: [...ports].sort((a, b) => Number(a) - Number(b) || a.localeCompare(b)),
+    fail2banHook,
+    hasEstablished,
+    hasDns,
+    hasBridgeAccept,
+    hasFinalDrop,
+  };
+}
+
+/**
+ * Lecture iptables hôte via nsenter (même pattern que apt).
+ */
+async function runHostIptables(args) {
+  const { stdout, stderr } = await execFileAsync(
+    'docker',
+    [
+      'run',
+      '--rm',
+      '--privileged',
+      '--pid=host',
+      'alpine:3.20',
+      'nsenter',
+      '--target',
+      '1',
+      '--mount',
+      '--uts',
+      '--ipc',
+      '--net',
+      '--',
+      'iptables',
+      ...args,
+    ],
+    {
+      timeout: 20000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: {
+        PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        DOCKER_HOST: `unix://${DOCKER_SOCKET_PATH}`,
+      },
+    },
+  );
+  return {
+    stdout: (stdout || '').trim(),
+    stderr: (stderr || '').trim(),
+  };
+}
+
+/**
+ * GET /api/security/firewall — chaîne iptables DOCKER-USER (live)
+ */
+router.get('/firewall', async (req, res) => {
+  try {
+    let listOut = '';
+    let refs = null;
+    try {
+      const { stdout } = await runHostIptables([
+        '-L',
+        'DOCKER-USER',
+        '-n',
+        '-v',
+        '--line-numbers',
+      ]);
+      listOut = stdout;
+      const refMatch = listOut.match(/Chain\s+DOCKER-USER\s+\((\d+)\s+references?\)/i);
+      refs = refMatch ? Number(refMatch[1]) : null;
+    } catch (err) {
+      const detail = (err.stderr || err.message || '').toString().slice(0, 300);
+      return res.status(500).json({
+        success: false,
+        error: detail || 'Impossible de lire la chaîne DOCKER-USER',
+      });
+    }
+
+    const rules = parseDockerUserList(listOut);
+    const summary = summarizeDockerUserRules(rules);
+
+    let persistentContent = readText(IPTABLES_RULES_V4);
+    let persistentReadable = persistentContent != null;
+    if (!persistentReadable) {
+      try {
+        const { stdout } = await execFileAsync(
+          'docker',
+          [
+            'run',
+            '--rm',
+            '--privileged',
+            '--pid=host',
+            'alpine:3.20',
+            'nsenter',
+            '--target',
+            '1',
+            '--mount',
+            '--uts',
+            '--ipc',
+            '--net',
+            '--',
+            'sh',
+            '-c',
+            'cat /etc/iptables/rules.v4 2>/dev/null | head -c 500000',
+          ],
+          {
+            timeout: 15000,
+            maxBuffer: 1024 * 1024,
+            env: {
+              PATH:
+                process.env.PATH ||
+                '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+              DOCKER_HOST: `unix://${DOCKER_SOCKET_PATH}`,
+            },
+          },
+        );
+        persistentContent = stdout || '';
+        persistentReadable = true;
+      } catch {
+        persistentReadable = false;
+      }
+    }
+    const persistent =
+      typeof persistentContent === 'string' &&
+      persistentContent.includes('DOCKER-USER');
+
+    const active = rules.length > 0 && refs != null;
 
     res.json({
       success: true,
       data: {
-        installed: confExists || binaryExists,
-        binaryPresent: binaryExists,
-        enabledInConf: conf.enabled,
+        chain: 'DOCKER-USER',
         active,
-        logLevel: conf.logLevel,
-        ipv6: defaults.ipv6,
-        defaultInput: defaults.defaultInput,
-        defaultOutput: defaults.defaultOutput,
-        defaultForward: defaults.defaultForward,
+        references: refs,
+        ruleCount: rules.length,
         rules,
-        note: !binaryExists
-          ? 'Le paquet ufw est absent (config résiduelle). Les règles listées viennent de /etc/ufw.'
-          : null,
+        summary,
+        persistent,
+        persistentReadable: persistentContent != null,
+        healthy:
+          active &&
+          summary.hasFinalDrop &&
+          summary.hasEstablished &&
+          (summary.allowPorts.includes('80') || summary.allowPorts.includes('443')),
       },
     });
   } catch (err) {
-    console.error('security ufw error:', err.message);
+    console.error('security firewall error:', err.message);
     res.status(500).json({
       success: false,
-      error: err.message || 'Erreur UFW',
+      error: err.message || 'Erreur firewall',
     });
   }
 });
@@ -626,6 +963,15 @@ router.post('/updates/upgrade', async (req, res) => {
     } catch (refreshErr) {
       console.warn('apt upgrade: refresh counts failed:', refreshErr.message);
     }
+    await logAction({
+      category: 'security',
+      action: 'apt.upgrade',
+      target: doAll ? 'all' : pkg,
+      summary: doAll
+        ? `Apt upgrade (${upgraded.length} paquets)`
+        : `Apt upgrade « ${pkg} »`,
+      detail: { upgraded },
+    });
     res.json({
       success: true,
       data: {
@@ -638,6 +984,14 @@ router.post('/updates/upgrade', async (req, res) => {
     aptUpgradeInFlight = false;
     const msg = (err.message || 'Échec apt upgrade').toString().slice(0, 400);
     console.error('security updates upgrade error:', msg);
+    await logAction({
+      category: 'security',
+      action: 'apt.upgrade',
+      status: 'error',
+      target: String(req.body?.package || (req.body?.all ? 'all' : '')),
+      summary: 'Échec apt upgrade',
+      error: msg,
+    });
     res.status(500).json({
       success: false,
       error: msg,

@@ -3,8 +3,10 @@
  */
 
 const express = require('express');
-const { wpCliExec, execInContainer } = require('../lib/wp-cli');
+const { wpCliExec, execInContainer, wpEvalPhp } = require('../lib/wp-cli');
 const { validatePluginStatus, validateWpUrl } = require('../lib/validate');
+const { listPluginsNetworkMerged, listPluginsOnContext } = require('../lib/wp-plugins');
+const { logAction } = require('../lib/activity-log');
 
 const router = express.Router();
 
@@ -62,13 +64,15 @@ router.get('/sites', async (req, res) => {
  */
 router.get('/info', async (req, res) => {
   try {
-    const [coreInfo, optionRes] = await Promise.all([
-      wpCliExec(['core', 'version']),
-      wpCliExec(['option', 'get', 'siteurl']),
+    const [coreInfo, optionRes, multisiteRes] = await Promise.all([
+      wpCliExec(['core', 'version'], { format: false }),
+      wpCliExec(['option', 'get', 'siteurl'], { format: false }),
+      wpCliExec(['eval', "echo is_multisite() ? 'true' : 'false';"], {
+        format: false,
+      }),
     ]);
     const version = coreInfo.stdout?.trim() || null;
     const siteurl = optionRes.stdout?.trim() || null;
-    const multisiteRes = await wpCliExec(['eval', "echo is_multisite() ? 'true' : 'false';"], { format: false });
     const multisite = multisiteRes.stdout === 'true';
     res.json({
       success: true,
@@ -142,48 +146,86 @@ router.get('/site-info', async (req, res) => {
 });
 
 /**
- * GET /plugins - Liste des plugins (optionnel: ?url= pour cibler un site du multisite)
+ * GET /plugins - Liste unifiée des plugins (multisite)
+ * Query:
+ *   - network=1 (défaut) : agrège tous les sites (update / actif ≥ 1 site)
+ *   - url= : contexte d’un seul site (legacy)
+ *   - status= : filtre WP-CLI (uniquement avec url=)
  */
 router.get('/plugins', async (req, res) => {
   try {
     const url = req.query.url;
     const status = req.query.status;
-    const statusCheck = validatePluginStatus(status);
-    if (!statusCheck.valid) {
-      return res.status(400).json({ success: false, error: statusCheck.error });
-    }
+    const network =
+      req.query.network === undefined ||
+      req.query.network === '1' ||
+      req.query.network === 'true';
+
     if (url) {
       const urlCheck = validateWpUrl(url);
       if (!urlCheck.valid) {
         return res.status(400).json({ success: false, error: urlCheck.error });
       }
+      const statusCheck = validatePluginStatus(status);
+      if (!statusCheck.valid) {
+        return res.status(400).json({ success: false, error: statusCheck.error });
+      }
+      const args = [
+        'plugin',
+        'list',
+        '--fields=name,title,status,version,update,update_version',
+      ];
+      if (status) args.push(`--status=${status.trim()}`);
+      const { stdout, stderr, exitCode } = await wpCliExec(args, {
+        url: url.trim(),
+        timeout: 45000,
+      });
+      if (exitCode !== 0) {
+        const errMsg = (stderr && stderr.trim()) || 'Erreur WP-CLI';
+        console.error('wp plugin list failed', {
+          url,
+          exitCode,
+          stderr: stderr?.slice(0, 500),
+        });
+        return res.status(500).json({
+          success: false,
+          error: errMsg,
+          stderr: stderr || undefined,
+          exitCode,
+        });
+      }
+      let plugins = [];
+      try {
+        plugins = stdout ? JSON.parse(stdout) : [];
+      } catch {
+        return res.status(500).json({
+          success: false,
+          error: 'Réponse WP-CLI invalide (JSON attendu)',
+        });
+      }
+      return res.json({ success: true, count: plugins.length, plugins });
     }
-    const args = ['plugin', 'list', '--fields=name,title,status,version,update,update_version'];
-    if (status) args.push(`--status=${status.trim()}`);
-    const { stdout, stderr, exitCode } = await wpCliExec(args, {
-      url: url ? url.trim() : undefined,
+
+    if (!network) {
+      const single = await listPluginsOnContext(null);
+      if (!single.ok) {
+        return res.status(500).json({ success: false, error: single.error });
+      }
+      return res.json({
+        success: true,
+        count: single.plugins.length,
+        plugins: single.plugins,
+      });
+    }
+
+    const { plugins, summary, errors } = await listPluginsNetworkMerged();
+    res.json({
+      success: true,
+      count: plugins.length,
+      plugins,
+      summary,
+      errors: errors.length ? errors : undefined,
     });
-    if (exitCode !== 0) {
-      const errMsg = (stderr && stderr.trim()) || 'Erreur WP-CLI';
-      console.error('wp plugin list failed', { url, exitCode, stderr: stderr?.slice(0, 500) });
-      return res.status(500).json({
-        success: false,
-        error: errMsg,
-        stderr: stderr || undefined,
-        exitCode,
-      });
-    }
-    let plugins = [];
-    try {
-      plugins = stdout ? JSON.parse(stdout) : [];
-    } catch (e) {
-      return res.status(500).json({
-        success: false,
-        error: 'Réponse WP-CLI invalide (JSON attendu)',
-        raw: stdout,
-      });
-    }
-    res.json({ success: true, count: plugins.length, plugins });
   } catch (err) {
     console.error('wp plugin list error:', err.message);
     res.status(500).json({
@@ -211,14 +253,25 @@ router.post('/plugins/update', async (req, res) => {
         return res.status(400).json({ success: false, error: urlCheck.error });
       }
     }
+    const { clearPluginUpdateCache } = require('../lib/wp-plugins');
     const args = ['plugin', 'update', plugin];
     const { stdout, stderr, exitCode } = await wpCliExec(args, {
       url: url || undefined,
       format: false,
+      timeout: 120000,
     });
     if (exitCode !== 0) {
       const errMsg = (stderr && stderr.trim()) || 'Erreur WP-CLI';
       console.error('wp plugin update failed', { plugin, url, exitCode, stderr: stderr?.slice(0, 500) });
+      await logAction({
+        category: 'wordpress',
+        action: 'plugin.update',
+        status: 'error',
+        target: plugin,
+        summary: `Échec MAJ plugin « ${plugin} »`,
+        detail: { url: url || null },
+        error: errMsg,
+      });
       return res.status(500).json({
         success: false,
         error: errMsg,
@@ -226,9 +279,25 @@ router.post('/plugins/update', async (req, res) => {
         exitCode,
       });
     }
+    await clearPluginUpdateCache();
+    await logAction({
+      category: 'wordpress',
+      action: 'plugin.update',
+      target: plugin,
+      summary: `Plugin « ${plugin} » mis à jour`,
+      detail: { url: url || null },
+    });
     res.json({ success: true, message: `Plugin ${plugin} mis à jour`, stdout: stdout || undefined });
   } catch (err) {
     console.error('wp plugin update error:', err.message);
+    await logAction({
+      category: 'wordpress',
+      action: 'plugin.update',
+      status: 'error',
+      target: String(req.body?.plugin || ''),
+      summary: 'Échec mise à jour plugin',
+      error: err.message,
+    });
     res.status(500).json({
       success: false,
       error: err.message || 'Erreur lors de la mise à jour du plugin',
@@ -237,81 +306,72 @@ router.post('/plugins/update', async (req, res) => {
 });
 
 /**
- * GET /recent-changes - 5 dernières modifications (posts/pages) sur tout le multisite
+ * GET /recent-changes - dernières modifications sur tout le multisite
  */
 router.get('/recent-changes', async (req, res) => {
   try {
-    // 1. Récupérer la liste des sites
-    const sitesRes = await wpCliExec(['site', 'list'], { format: 'json' });
-    if (sitesRes.exitCode !== 0) {
+    const php = `<?php
+$items = array();
+$sites = is_multisite()
+  ? get_sites(array('number' => 500))
+  : array((object) array('blog_id' => get_current_blog_id()));
+
+foreach ($sites as $site) {
+  $bid = (int) $site->blog_id;
+  if (is_multisite()) switch_to_blog($bid);
+  $site_url = get_site_url($bid);
+  $site_name = get_bloginfo('name') ?: $site_url;
+  $q = new WP_Query(array(
+    'post_type' => array('post', 'page'),
+    'post_status' => array('publish', 'draft', 'private', 'pending'),
+    'posts_per_page' => 5,
+    'orderby' => 'modified',
+    'order' => 'DESC',
+    'ignore_sticky_posts' => true,
+    'no_found_rows' => true,
+  ));
+  foreach ($q->posts as $p) {
+    $author = get_userdata($p->post_author);
+    $items[] = array(
+      'blog_id' => $bid,
+      'site_url' => $site_url,
+      'site_name' => $site_name,
+      'title' => get_the_title($p),
+      'modified' => get_post_modified_time('c', true, $p),
+      'type' => $p->post_type,
+      'url' => get_permalink($p),
+      'author' => $author ? ($author->display_name ?: $author->user_login) : null,
+      'status' => $p->post_status,
+    );
+  }
+  wp_reset_postdata();
+  if (is_multisite()) restore_current_blog();
+}
+
+usort($items, function ($a, $b) {
+  return strcmp($b['modified'], $a['modified']);
+});
+echo json_encode(array_slice($items, 0, 12));
+`;
+    const { stdout, stderr, exitCode } = await wpEvalPhp(php, {
+      timeout: 60000,
+    });
+    if (exitCode !== 0) {
       return res.status(500).json({
         success: false,
-        error: sitesRes.stderr || 'Erreur liste des sites',
+        error: (stderr && stderr.trim()) || 'Erreur modifications récentes',
       });
     }
-    let sites = [];
+    let changes = [];
     try {
-      sites = sitesRes.stdout ? JSON.parse(sitesRes.stdout) : [];
+      changes = stdout ? JSON.parse(stdout) : [];
+      if (!Array.isArray(changes)) changes = [];
     } catch {
-      return res.status(500).json({ success: false, error: 'Réponse sites invalide' });
+      return res.status(500).json({
+        success: false,
+        error: 'Réponse modifications invalide',
+      });
     }
-    // 2. Pour chaque site, récupérer les 3 derniers posts/pages modifiés (3 à la fois pour limiter la charge)
-    const args = ['post', 'list', '--post_type=post,page', '--post_status=publish', '--orderby=post_modified', '--order=DESC', '--posts_per_page=3', '--fields=ID,post_title,post_modified,post_type,url,post_author'];
-    const concurrency = 3;
-    const perSite = [];
-    for (let i = 0; i < sites.length; i += concurrency) {
-      const batch = sites.slice(i, i + concurrency);
-      const batchRes = await Promise.all(
-        batch.map(async (site) => {
-          const { stdout, exitCode } = await wpCliExec(args, { url: site.url });
-          if (exitCode !== 0) return [];
-          try {
-            const posts = stdout ? JSON.parse(stdout) : [];
-            return posts.map((p) => ({ ...p, site_url: site.url, blog_id: site.blog_id }));
-          } catch {
-            return [];
-          }
-        })
-      );
-      perSite.push(...batchRes);
-    }
-    // 3. Fusionner, trier par date, garder les 5 premiers
-    const merged = perSite.flat();
-    merged.sort((a, b) => new Date(b.post_modified) - new Date(a.post_modified));
-    const top5 = merged.slice(0, 5);
-
-    // 4. Récupérer les noms d'auteurs (utilisateurs partagés en multisite)
-    const authorIds = [...new Set(top5.map((p) => p.post_author).filter(Boolean))];
-    const authorMap = {};
-    for (const authorId of authorIds) {
-      const { stdout, exitCode } = await wpCliExec(
-        ['user', 'get', String(authorId), '--field=display_name'],
-        { format: false }
-      );
-      authorMap[authorId] = exitCode === 0 && stdout ? stdout.trim() : null;
-    }
-
-    // 5. Récupérer les noms des sites (wp option get blogname)
-    const siteUrls = [...new Set(top5.map((p) => p.site_url))];
-    const siteNameMap = {};
-    for (const siteUrl of siteUrls) {
-      const { stdout, exitCode } = await wpCliExec(
-        ['option', 'get', 'blogname'],
-        { url: siteUrl, format: false }
-      );
-      siteNameMap[siteUrl] = exitCode === 0 && stdout ? stdout.trim() : null;
-    }
-
-    const changes = top5.map((p) => ({
-      blog_id: p.blog_id,
-      site_url: p.site_url,
-      site_name: siteNameMap[p.site_url] || null,
-      title: p.post_title,
-      modified: p.post_modified,
-      type: p.post_type,
-      url: p.url || null,
-      author: authorMap[p.post_author] || null,
-    }));
     res.json({ success: true, count: changes.length, changes });
   } catch (err) {
     console.error('wp recent-changes error:', err.message);
@@ -324,66 +384,102 @@ router.get('/recent-changes', async (req, res) => {
 });
 
 /**
- * GET /connexions - 10 dernières connexions au backoffice (sessions actives)
+ * GET /connexions - sessions backoffice + super-admins
  */
 router.get('/connexions', async (req, res) => {
   try {
-    const php = [
-      '$site_map = [];',
-      'if (is_multisite()) {',
-      '  $sites = get_sites([\'number\' => 500]);',
-      '  foreach ($sites as $site) {',
-      '    $bid = (int) $site->blog_id;',
-      '    switch_to_blog($bid);',
-      '    $site_map[$bid] = [\'url\' => get_site_url($bid), \'name\' => get_bloginfo(\'name\') ?: get_site_url($bid)];',
-      '    restore_current_blog();',
-      '  }',
-      '} else {',
-      '  $site_map[1] = [\'url\' => home_url(), \'name\' => get_bloginfo(\'name\')];',
-      '}',
-      '$results = [];',
-      '$users = get_users([\'number\' => 100]);',
-      'foreach ($users as $user) {',
-      '  $tokens = WP_Session_Tokens::get_instance($user->ID);',
-      '  if (!$tokens) continue;',
-      '  $sessions = $tokens->get_all();',
-      '  $primary_blog = (int) get_user_meta($user->ID, \'primary_blog\', true) ?: 1;',
-      '  foreach ($sessions as $s) {',
-      '    if (!empty($s[\'login\'])) {',
-      '      $bid = isset($s[\'blog_id\']) ? (int) $s[\'blog_id\'] : $primary_blog;',
-      '      $site = $site_map[$bid] ?? null;',
-      '      $results[] = [\'user\' => $user->display_name ?: $user->user_login, \'login\' => gmdate(\'c\', $s[\'login\']), \'site_url\' => $site ? $site[\'url\'] : null, \'site_name\' => $site ? $site[\'name\'] : null];',
-      '    }',
-      '  }',
-      '}',
-      'usort($results, function($a, $b) { return strcmp($b[\'login\'], $a[\'login\']); });',
-      'echo json_encode(array_slice($results, 0, 10));',
-    ].join(' ');
-    const phpCode = php.replace(/\n/g, ' ').trim().replace(/\$/g, '\\$').replace(/"/g, '\\"');
-    const { stdout, stderr, exitCode } = await wpCliExec(
-      ['eval', `"${phpCode}"`],
-      { format: false }
-    );
-    if (exitCode !== 0) {
-      return res.status(500).json({
-        success: false,
-        error: 'Erreur WP-CLI',
-        stderr: stderr || undefined,
-        exitCode,
-      });
-    }
+    const php = `<?php
+$site_map = [];
+if (is_multisite()) {
+  foreach (get_sites(['number' => 500]) as $site) {
+    $bid = (int) $site->blog_id;
+    switch_to_blog($bid);
+    $site_map[$bid] = [
+      'url' => get_site_url($bid),
+      'name' => get_bloginfo('name') ?: get_site_url($bid),
+    ];
+    restore_current_blog();
+  }
+} else {
+  $site_map[1] = ['url' => home_url(), 'name' => get_bloginfo('name')];
+}
+$results = [];
+foreach (get_users(['number' => 200, 'fields' => 'all']) as $user) {
+  $tokens = WP_Session_Tokens::get_instance($user->ID);
+  if (!$tokens) continue;
+  $sessions = $tokens->get_all();
+  $primary_blog = (int) get_user_meta($user->ID, 'primary_blog', true) ?: 1;
+  foreach ($sessions as $s) {
+    if (empty($s['login'])) continue;
+    $bid = isset($s['blog_id']) ? (int) $s['blog_id'] : $primary_blog;
+    $site = $site_map[$bid] ?? null;
+    $results[] = [
+      'user' => $user->display_name ?: $user->user_login,
+      'login' => gmdate('c', $s['login']),
+      'site_url' => $site ? $site['url'] : null,
+      'site_name' => $site ? $site['name'] : null,
+    ];
+  }
+}
+usort($results, function ($a, $b) { return strcmp($b['login'], $a['login']); });
+echo json_encode(array_slice($results, 0, 20));
+`;
+
+    const [sessionsRes, superRes, adminsRes] = await Promise.all([
+      wpEvalPhp(php, { timeout: 45000 }),
+      wpCliExec(['super-admin', 'list'], { format: false, timeout: 20000 }),
+      wpCliExec(
+        ['user', 'list', '--role=administrator', '--fields=ID,user_login,display_name,user_email'],
+        { format: 'json', timeout: 30000 },
+      ),
+    ]);
+
     let connexions = [];
-    try {
-      connexions = stdout ? JSON.parse(stdout) : [];
-    } catch {
-      connexions = [];
+    let sessionsError = null;
+    if (sessionsRes.exitCode !== 0) {
+      sessionsError =
+        (sessionsRes.stderr && sessionsRes.stderr.trim()) ||
+        'Impossible de lire les sessions';
+    } else {
+      try {
+        connexions = sessionsRes.stdout ? JSON.parse(sessionsRes.stdout) : [];
+        if (!Array.isArray(connexions)) connexions = [];
+      } catch {
+        connexions = [];
+        sessionsError = 'Réponse sessions invalide';
+      }
     }
-    res.json({ success: true, count: connexions.length, connexions });
+
+    let superAdmins = [];
+    if (superRes.exitCode === 0 && superRes.stdout) {
+      superAdmins = superRes.stdout
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+    }
+
+    let administrators = [];
+    if (adminsRes.exitCode === 0 && adminsRes.stdout) {
+      try {
+        administrators = JSON.parse(adminsRes.stdout) || [];
+      } catch {
+        administrators = [];
+      }
+    }
+
+    res.json({
+      success: true,
+      count: connexions.length,
+      connexions,
+      super_admins: superAdmins,
+      administrators,
+      sessions_error: sessionsError || undefined,
+    });
   } catch (err) {
     console.error('wp connexions error:', err.message);
     res.status(500).json({
       success: false,
-      error: 'Erreur lors de la récupération des connexions',
+      error: 'Erreur lors de la récupération des accès',
       message: err.message,
     });
   }
