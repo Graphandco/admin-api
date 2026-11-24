@@ -389,29 +389,40 @@ echo json_encode(array_slice($items, 0, 12));
 router.get('/connexions', async (req, res) => {
   try {
     const php = `<?php
+$results = [];
 $site_map = [];
+$main_site_id = is_multisite() ? get_main_site_id() : 1;
+
 if (is_multisite()) {
+  // Toujours inclure le site principal, m\u00eame s'il n'est pas dans les 500 premiers retourn\u00e9s
+  $main_details = get_blog_details($main_site_id);
+  $site_map[$main_site_id] = [
+    'url' => $main_details ? $main_details->siteurl : get_site_url($main_site_id),
+    'name' => ($main_details && $main_details->blogname) ? $main_details->blogname : ($main_details ? $main_details->siteurl : get_site_url($main_site_id)),
+  ];
   foreach (get_sites(['number' => 500]) as $site) {
     $bid = (int) $site->blog_id;
-    switch_to_blog($bid);
-    $site_map[$bid] = [
-      'url' => get_site_url($bid),
-      'name' => get_bloginfo('name') ?: get_site_url($bid),
-    ];
-    restore_current_blog();
+    try {
+      switch_to_blog($bid);
+      $details = get_blog_details($bid);
+      $site_map[$bid] = [
+        'url' => $details ? $details->siteurl : get_site_url($bid),
+        'name' => ($details && $details->blogname) ? $details->blogname : ($details ? $details->siteurl : get_site_url($bid)),
+      ];
+    } finally {
+      restore_current_blog();
+    }
   }
 } else {
-  $site_map[1] = ['url' => home_url(), 'name' => get_bloginfo('name')];
+  $site_map[$main_site_id] = ['url' => home_url(), 'name' => get_bloginfo('name') ?: home_url()];
 }
-$results = [];
-foreach (get_users(['number' => 200, 'fields' => 'all']) as $user) {
+
+foreach (get_users(['number' => 500, 'fields' => ['ID', 'user_login', 'display_name'], 'blog_id' => 0]) as $user) {
   $tokens = WP_Session_Tokens::get_instance($user->ID);
   if (!$tokens) continue;
-  $sessions = $tokens->get_all();
-  $primary_blog = (int) get_user_meta($user->ID, 'primary_blog', true) ?: 1;
-  foreach ($sessions as $s) {
+  foreach ($tokens->get_all() as $s) {
     if (empty($s['login'])) continue;
-    $bid = isset($s['blog_id']) ? (int) $s['blog_id'] : $primary_blog;
+    $bid = isset($s['blog_id']) ? (int) $s['blog_id'] : $main_site_id;
     $site = $site_map[$bid] ?? null;
     $results[] = [
       'user' => $user->display_name ?: $user->user_login,
@@ -421,12 +432,13 @@ foreach (get_users(['number' => 200, 'fields' => 'all']) as $user) {
     ];
   }
 }
+
 usort($results, function ($a, $b) { return strcmp($b['login'], $a['login']); });
-echo json_encode(array_slice($results, 0, 20));
+echo json_encode(array_slice($results, 0, 50));
 `;
 
     const [sessionsRes, superRes, adminsRes] = await Promise.all([
-      wpEvalPhp(php, { timeout: 45000 }),
+      wpEvalPhp(php, { timeout: 90000 }),
       wpCliExec(['super-admin', 'list'], { format: false, timeout: 20000 }),
       wpCliExec(
         ['user', 'list', '--role=administrator', '--fields=ID,user_login,display_name,user_email'],
@@ -434,19 +446,27 @@ echo json_encode(array_slice($results, 0, 20));
       ),
     ]);
 
+    const limit_users = 500;
+    const limit_sites = 500;
     let connexions = [];
     let sessionsError = null;
     if (sessionsRes.exitCode !== 0) {
       sessionsError =
         (sessionsRes.stderr && sessionsRes.stderr.trim()) ||
         'Impossible de lire les sessions';
+    } else if (!sessionsRes.stdout) {
+      connexions = [];
     } else {
       try {
-        connexions = sessionsRes.stdout ? JSON.parse(sessionsRes.stdout) : [];
-        if (!Array.isArray(connexions)) connexions = [];
+        connexions = JSON.parse(sessionsRes.stdout);
+        if (!Array.isArray(connexions)) {
+          connexions = [];
+          sessionsError = 'Réponse sessions invalide';
+        }
       } catch {
         connexions = [];
         sessionsError = 'Réponse sessions invalide';
+        console.error('GET /connexions: stdout non JSON', sessionsRes.stdout.slice(0, 2000));
       }
     }
 
@@ -470,10 +490,12 @@ echo json_encode(array_slice($results, 0, 20));
     res.json({
       success: true,
       count: connexions.length,
+      limit_users,
+      limit_sites,
       connexions,
       super_admins: superAdmins,
       administrators,
-      sessions_error: sessionsError || undefined,
+      sessions_error: sessionsError === null ? null : sessionsError,
     });
   } catch (err) {
     console.error('wp connexions error:', err.message);

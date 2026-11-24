@@ -78,10 +78,16 @@ API Express : Docker, MySQL, monitoring, WordPress (WP-CLI), SeaweedFS, sécurit
 - **Quoi** : ajout du bucket `wordpress` (médias du multisite WordPress) dans le monitoring SeaweedFS. Le bucket est privé (`private`), lu/écrit via l’identité S3 `wordpress` ; la lecture publique est assurée côté Caddy pour les URLs `/wp-content/uploads/sites/<id>`. Mise à jour du message de non-configuration.
 - **Fichiers** : `lib/seaweed-storage.js`, `routes/seaweedfs.js`, `.env` (clés ajoutées hors Git)
 
+### 2026-11-24 — Sessions actives réseau WordPress (GET /connexions)
+- **Agent** : session courante
+- **Quoi** : `GET /connexions` passe à la liste réseau des sessions actives WordPress. Le bloc PHP parcourt tous les sites du multisite (`get_sites`, limite 500) et le site principal (`get_main_site_id()`) est garanti présent dans la carte. Les utilisateurs sont chargés avec un `fields` ciblé (`ID`, `user_login`, `display_name`). Le fallback `blog_id` d’un token utilise `get_main_site_id()` au lieu de `1`. La boucle `get_sites` protège chaque `switch_to_blog` par un `try/finally` avec `restore_current_blog` pour éviter toute corruption du blog courant. En cas de `stdout` non JSON, la route logue le contenu brut via `console.error` mais conserve `success: true` avec `sessions_error`. La réponse expose `limit_users: 500` et `limit_sites: 500`, et `sessions_error` est toujours présent (`null` si pas d’erreur). Les champs de sortie restent `{ user, login, site_url, site_name }`. Limite de résultats portée à 50. Timeout `wpEvalPhp` porté de 45 000 ms à 90 000 ms. Les champs `super_admins` et `administrators` sont conservés.
+- **Fichiers** : `routes/wordpress.js`
+
 ---
 
 ## Points d’attention
 
 - Socket Docker + `/hostfs` + `/hostproc` : ne pas casser les montages compose.
 - `logAction` ne doit jamais faire échouer une route métier.
+- `GET /connexions` : le champ `administrators` contient `user_email` (demandé à WP-CLI) — ne pas l'afficher tel quel côté front (la carte « Connectés » n'affiche que `display_name`/`user_login`). Risque résiduel : timeout 90 s si le réseau multisite grossit fortement.
 - Rebuild : `cd admin-api && docker compose build admin-api && docker compose up -d admin-api`
