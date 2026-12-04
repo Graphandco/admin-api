@@ -831,7 +831,14 @@ router.post('/container/:id/pull', async (req, res) => {
 router.get('/updates', async (req, res) => {
   try {
     const containers = await docker.listContainers({ all: true });
-    const targets = containers.filter((c) => isOfficialImage(c.Image));
+    // Les IDs bruts (ex. 69a3d706bb5b après pré-pull Watchtower) sont
+    // conservés : checkContainerImageUpdate résout le nom réel via inspect.
+    const targets = containers.filter(
+      (c) =>
+        isOfficialImage(c.Image) ||
+        /^[a-f0-9]{12}$/i.test(c.Image || '') ||
+        /^sha256:/i.test(c.Image || ''),
+    );
 
     const results = [];
     for (const c of targets) {
